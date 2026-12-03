@@ -585,12 +585,16 @@ pipeline's to ~15 significant digits:
 |---|:--:|:--:|
 | naive | −0.0396 | −0.040 |
 | fade / AR(1) | 0.2013 | 0.201 |
-| ElasticNet | not re-run for R14 (see below) | 0.282 |
+| ElasticNet | 0.2825 | 0.282 |
 | Forma (released 5-seed Gaussian mixture) | 0.3149 | 0.315 |
 
-ElasticNet is the one row not re-run on R14: see the memory note under
-[Reference baselines](#reference-baselines). Its 0.282 is the research
-pipeline's figure, which uses the same scikit-learn estimator and grid.
+The ElasticNet row scores the research pipeline's R14 forecast with this
+repo's `evaluate`. That forecast comes from the same scikit-learn estimator
+and grid as `baselines --which elasticnet`. Its R² (0.28248669203808174) and
+MAE (0.4488147199216988) agree with the research pipeline's to the last
+digit. The forecast was not regenerated with this package's `baselines`
+command; see the memory note under
+[Reference baselines](#reference-baselines) before running it yourself.
 
 **Sub-sample analysis.** The same flag scores any narrower pool — e.g. a mask
 intersected with a model that only covers 25 targets (the paper's GBM column,
