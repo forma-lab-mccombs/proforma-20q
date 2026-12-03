@@ -1,8 +1,8 @@
 # ProForma-20Q canonical task definition.
 #
 # This file is the SINGLE SOURCE OF TRUTH for the benchmark task. Every field is
-# distilled from the R13 build in the main Forma research repo
-# (configs/r13_baselines.yaml data section) so that a rebuild here reproduces the
+# distilled from the R14 build in the main Forma research repo
+# (configs/r14_baselines.yaml data section; the ICAIF '26 camera-ready round) so that a rebuild here reproduces the
 # exact data environment the ICAIF '26 paper evaluates on. Do NOT edit these
 # values to "improve" a result -- changing them defines a different benchmark.
 #
@@ -13,7 +13,7 @@ benchmark:
   name: proforma-20q
   # Bumps when the task definition (splits/targets/transform) changes in a way
   # that invalidates published checksums and leaderboard numbers.
-  task_version: "r13"
+  task_version: "r14"
   feature_set: pf_full            # the 78 pf_full statement items (see feature_sets.yaml)
 
 # ---------------------------------------------------------------------------
@@ -33,39 +33,21 @@ universe:
   # Note the exact predicate, which is deliberate and load-bearing:
   #     sich.isna() | ~sich.between(start, end)
   # i.e. a MISSING sich is KEPT ("missing != financial"). `sich` is absent on
-  # ~46.5% of raw rows (100% in the 1970s), so ~7.8% of the final sample is
+  # ~40.7% of raw rows (100% in the 1970s), so ~7.0% of the final sample is
   # financial by NAICS. This matches the upstream research pipeline; changing it
   # to drop missing-sich rows would define a different, smaller universe.
   sector_exclusions:
     sic_ranges:
       - { start: 6000, end: 6999 }
 
-  # ---------------------------------------------------------------------------
-  # CRSP-Compustat link (crsp.ccmxpf_lnkhist). THIS IS PART OF THE SAMPLE
-  # DEFINITION, not an enrichment step -- which is why it lives here rather than
-  # only in download.py.
-  #
-  # The merge attaches `permno` and produces a two-regime outcome:
-  #   - firms WITH a CCM link are trimmed to their link windows (firm-quarters
-  #     with datadate outside every valid window are dropped);
-  #   - firms with NO link at all are RETAINED IN FULL, with NaN permno. On the
-  #     canonical 1970-2024 pull that is 29.0% of the panel (495,440
-  #     firm-quarters; ~50% of the 2020s), largely Canadian filers plus smaller
-  #     US firms; 34.4% of the shipped test split is unlinked.
-  # A CRSP listing is NOT a membership requirement. Skipping the merge still
-  # yields a different, larger universe (linked firms' out-of-window quarters
-  # come back) whose scores are not comparable to the leaderboard.
-  #
-  # `permno` itself is never read downstream. The window trim is the point, and
-  # it is retained for comparability with the published sample.
-  #
-  # CRSP entitlement is therefore REQUIRED -- to reproduce the trimming of
-  # linked firms, not because the sample is CRSP-listed.
-  crsp_link:
-    table: "crsp.ccmxpf_lnkhist"
-    linktype: [LU, LC]            # link types kept (primary / research-quality)
-    linkprim: [P, C]              # primary link markers kept
-    impose_link_dates: true       # keep rows with linkdt <= datadate <= linkenddt
+  # NO CRSP-Compustat link filter. Up to R13 the panel was merged with
+  # crsp.ccmxpf_lnkhist and LINKED firms were trimmed to their link windows
+  # (unlinked firms were kept in full); that dropped 292,812 firm-quarters
+  # (14.6% of the same-vintage pull) for reasons unrelated to Compustat data
+  # quality, and nothing downstream read the CRSP columns. From R14 the universe
+  # is comp.fundq + comp.co_industry alone: no CRSP entitlement is needed, and
+  # pre-IPO, private-period and post-delisting quarters are part of the sample.
+  # (Forma research repo #286.)
 
 # ---------------------------------------------------------------------------
 # Splits -- by CALENDAR time. train_end_year also moves the reg-stats
@@ -103,6 +85,10 @@ feature_engineering:
   reg_sig_feature_lags: [0, 8]
   reg_k_scale_lag: 4
   reg_k_feature_lags: [0, 8]
+  # asinh-k is chosen so asinh(k * r) has this TOTAL (Pearson) kurtosis
+  # (normal = 3). R13 and earlier targeted TOTAL 6 by a Fisher/Pearson slip
+  # (pandas' kurtosis() is EXCESS); R14 targets 3 as intended (Forma #285).
+  k_target_total_kurtosis: 3.0
   imputation:
     use: true
     n_factors: 10

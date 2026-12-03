@@ -25,20 +25,14 @@ def test_task_config_matches_paper():
     assert task["feature_engineering"]["yoy_changes"] == 8
 
 
-def test_crsp_link_filter_is_declared_in_the_task_definition():
-    """The CCM link merge trims linked firms to their link windows (firms with
-    no link are retained in full) -- it is part of the sample definition, so it
-    has to live in the file the README calls the single source of truth, not
-    only as module constants in download.py."""
-    from proforma20q.download import _CCM_LINKPRIM, _CCM_LINKTYPE, crsp_link_config
-
-    block = load_task_config()["universe"]["crsp_link"]
-    assert block["linktype"] == ["LU", "LC"]
-    assert block["linkprim"] == ["P", "C"]
-    assert block["table"] == "crsp.ccmxpf_lnkhist"
-    # the download reads the config, and it agrees with the historical constants
-    cfg = crsp_link_config()
-    assert cfg["linktype"] == _CCM_LINKTYPE and cfg["linkprim"] == _CCM_LINKPRIM
+def test_r14_task_definition_has_no_crsp_link_and_a_total_kurtosis_3_target():
+    """R14 drops the CRSP link-window trim (the universe is comp.fundq +
+    co_industry alone) and fixes the asinh-k target to TOTAL kurtosis 3 (R13
+    effectively targeted 6). Both are part of the task definition."""
+    task = load_task_config()
+    assert task["benchmark"]["task_version"] == "r14"
+    assert "crsp_link" not in task["universe"]
+    assert task["feature_engineering"]["k_target_total_kurtosis"] == 3.0
 
 
 def test_build_defaults_to_the_canonical_target_space():

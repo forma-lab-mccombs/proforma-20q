@@ -53,7 +53,7 @@ def run_baselines(
 
     Args:
         processed_dir: directory holding ``tabular_{split}__{suffix}.parquet``.
-        suffix: dataset suffix, e.g. ``pf_full__r13_node_optionD_indfe_val8``.
+        suffix: dataset suffix, e.g. ``pf_full__r14_node_optionD_indfe_val8``.
         output_dir: where forecast parquets are written.
         which: iterable of baseline names (default: all of ``BASELINES``).
         verbose: progress printing.

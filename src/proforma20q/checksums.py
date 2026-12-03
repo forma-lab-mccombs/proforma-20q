@@ -51,7 +51,7 @@ _STAT_DECIMALS = 6  # round published per-column moments
 
 # The canonical per-column statistics, gated (see the module docstring).
 COLUMN_STATS_REMOTE = "checksums/canonical_column_stats.json"
-COLUMN_STATS_MD5 = "428a9c3d4596e8472d4e3a5ee5d35d96"
+COLUMN_STATS_MD5 = "49b286101f1c8b9cb5ce971db10ac1a8"
 
 # Artifacts a full build produces (relative to the processed dir), by role.
 ARTIFACT_SPLITS = ("train", "val", "test")

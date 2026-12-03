@@ -6,7 +6,7 @@ import pandas as pd
 
 
 def synthetic_raw(n_firms: int = 24, start="1996Q1", end="2013Q4", seed: int = 7) -> pd.DataFrame:
-    """A tiny Compustat-like raw panel (post-``compustat_with_permno``) with a
+    """A tiny Compustat-like raw panel (post-download ``compustat_fundq``) with a
     handful of pf_full items, YTD cash-flow sources, and industry codes."""
     rng = np.random.default_rng(seed)
     firms = [f"{i:05d}" for i in range(n_firms)]
