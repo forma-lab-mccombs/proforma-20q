@@ -80,26 +80,37 @@ Two specific traps:
 
 ## 3. Resource preconditions — check before launching, not after
 
-Measured on the canonical 1970–2024 panel, 34 GB workstation:
+Measured on the canonical R14 (1970–2024, untrimmed) panel on a 64 GB
+workstation, except the download (measured on R13) and the linear family
+(R13 timings, on a train split ~15% smaller than R14's):
 
 | step | wall | peak RSS |
 |---|---|---|
 | `download` (default: 1-year chunks, 82-column projection) | ~1 h | a few GB |
 | `download --all-columns` in one call | — | **~100 GB; does not complete** |
-| `build --which tabular` | ~15 min | **20 GB** |
-| `baselines --which naive,fade` | ~15 min | 8.4 GB |
+| `build` (default: tabular + tuple) | ~20–35 min | **29 GB** |
+| `build --which tabular` | ~26 min | 21.2 GB |
+| `build --which tuple` | ~7.5 min | 19.4 GB |
+| `baselines --which naive,fade` | ~11 min | 10.4 GB |
 | `baselines --which linear` | **7–14 h** | ~10 GB |
-| `baselines --which elasticnet` | **2–4 h** | ~10 GB |
+| `baselines --which elasticnet` | **2–4 h** | ~10 GB **+ ~2.5 GB per CPU thread** |
+
+A 34 GB machine cannot run the default `build` in one go. Build the views
+separately (`--which tabular`, then `--which tuple`).
 
 - `linear` is the **most** expensive baseline, not the cheapest. Do not treat
   "reproduce the baselines" as a quick check.
-- A full-coverage forecast is **550,620,720 rows**. Never assemble one as a
+- `elasticnet` runs its CV grid with `n_jobs=-1`, and every worker copies the
+  ~2.4 GB fold. On a 32-thread, 64 GB machine it OOMs within two minutes.
+  Set `LOKY_MAX_CPU_COUNT` to a worker count that fits in memory before
+  launching it.
+- A full-coverage forecast is **617,034,600 rows**. Never assemble one as a
   single frame; use `proforma20q.schema.write_forecast_blocks`. Reading one back
-  as a frame needs ~73 GB, so nothing in the CLI does: `validate` and `evaluate`
+  as a frame needs ~81 GB, so nothing in the CLI does: `validate` and `evaluate`
   both stream it by row-group. Measured end to end, scoring one full-scale
-  submission against the canonical truth took **7.3 min at 12.2 GB peak**, of
-  which 3.8 GB is the truth frame and ~2.2 GB the dense residual array (per
-  model — budget that much again for each extra model in the comparison).
+  submission against the canonical truth took **3.9 min at 13.0 GB peak**.
+  Most of that is the truth frame plus a dense float32 residual array of ~2.5 GB
+  per model, so budget that much again for each extra model in the comparison.
   `read_forecast` still materializes; it is for small files.
 - When concatenating per-year panels yourself, take dtypes from the **Postgres
   declarations**, not from the chunks: a column that is entirely NULL in one year

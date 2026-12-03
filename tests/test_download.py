@@ -1,10 +1,8 @@
-"""Unit tests for the WRDS-free parts of download (the CCM link merge).
+"""Unit tests for the WRDS-free parts of download.
 
-No WRDS connection: attach_permno is pure pandas over a Compustat panel and a
-CCM link table, so the port's permno-attachment (date-range imposition, NaN link
-handling, column rename/drop) is fully testable on synthetic frames. The query
-shape (column projection, year chunking, dtype handling) is covered against a
-stub connection that answers `raw_sql` from synthetic frames.
+No WRDS connection: the query shape (column projection, year chunking, dtype
+handling) and the absence of any CRSP step are covered against a stub
+connection that answers `raw_sql` from synthetic frames.
 """
 from __future__ import annotations
 
@@ -14,62 +12,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from proforma20q.download import (attach_permno, coerce_declared_dtypes, download,
+from proforma20q.download import (RAW_PANEL_NAME, coerce_declared_dtypes, download,
                                   fundq_projection)
-
-
-def _link_row(gvkey, lpermno, lpermco, dt, enddt):
-    return {"gvkey": gvkey, "linkprim": "P", "liid": "01", "linktype": "LC",
-            "lpermno": lpermno, "lpermco": lpermco,
-            "linkdt": pd.Timestamp(dt), "linkenddt": pd.Timestamp(enddt)}
-
-
-def test_attach_permno_date_range_and_rename():
-    comp = pd.DataFrame({
-        "gvkey": ["001", "001", "002", "003"],
-        "datadate": pd.to_datetime(["2000-03-31", "2010-03-31", "2005-06-30", "2001-09-30"]),
-        "atq": [1.0, 2.0, 3.0, 4.0],
-    })
-    link = pd.DataFrame([
-        _link_row("001", 10001, 20001, "1999-01-01", "2005-12-31"),
-        _link_row("002", 10002, 20002, "1990-01-01", "2024-12-31"),
-    ])
-    out = attach_permno(comp, link)
-
-    assert "permno" in out.columns and "permco" in out.columns
-    assert "lpermno" not in out.columns
-    for dropped in ("linktype", "linkdt", "linkenddt", "linkprim"):
-        assert dropped not in out.columns
-    assert "jdate" in out.columns and "year" in out.columns
-
-    by_key = {(r.gvkey, r.datadate): r for r in out.itertuples()}
-    # 001 @2000 is inside the link window -> permno attached
-    assert by_key[("001", pd.Timestamp("2000-03-31"))].permno == 10001
-    # 001 @2010 is PAST linkenddt (2005) -> row dropped
-    assert ("001", pd.Timestamp("2010-03-31")) not in by_key
-    # 002 inside its (wide) window
-    assert by_key[("002", pd.Timestamp("2005-06-30"))].permno == 10002
-
-
-def test_attach_permno_unmatched_gvkey_survives_with_nan():
-    comp = pd.DataFrame({
-        "gvkey": ["999"],
-        "datadate": pd.to_datetime(["2015-12-31"]),
-        "atq": [5.0],
-    })
-    link = pd.DataFrame([_link_row("001", 10001, 20001, "1990-01-01", "2020-12-31")])
-    out = attach_permno(comp, link)
-    # gvkey with no link row: filled endpoints (min/max) keep it, permno is NaN.
-    assert len(out) == 1
-    assert np.isnan(out.iloc[0]["permno"])
-
-
-def test_attach_permno_year_and_jdate_derived():
-    comp = pd.DataFrame({"gvkey": ["001"], "datadate": pd.to_datetime(["2003-02-15"]), "atq": [1.0]})
-    link = pd.DataFrame([_link_row("001", 10001, 20001, "1990-01-01", "2020-12-31")])
-    out = attach_permno(comp, link).iloc[0]
-    assert out["year"] == 2003
-    assert out["jdate"] == pd.Timestamp("2003-02-28")
 
 
 # --------------------------------------------------------------------------- #
@@ -146,10 +90,6 @@ class _StubWRDS:
                 "datadate": pd.to_datetime(["1969-12-31", "1969-12-31"]),
                 "gvkey": ["001000", "001001"],
                 "sich": [3500.0, 2000.0], "naicsh": [334111.0, 311111.0]}))
-        if "ccmxpf_lnkhist" in sql:
-            return pd.DataFrame([
-                _link_row(g, 10000 + i, 20000 + i, "1950-01-01", "2030-01-01")
-                for i, g in enumerate(("001000", "001001"))])
         raise AssertionError("unexpected query: " + sql)
 
     def close(self):
@@ -189,7 +129,11 @@ def test_download_projects_columns_and_chunks_by_year(tmp_path):
     panel = pd.read_parquet(out, engine="fastparquet")
     assert len(panel) == 3 * 4 * 2            # 3 years x 4 quarters x 2 firms
     assert set(panel["gvkey"]) == {"001000", "001001"}
-    assert "permno" in panel.columns and panel["permno"].notna().all()
+    assert out.name == RAW_PANEL_NAME == "compustat_fundq.parquet"
+    assert "sich" in panel.columns and panel["sich"].notna().all()
+    # R14: no CRSP step. Nothing is attached from, or trimmed by, a link table.
+    assert not {"permno", "permco", "jdate"} & set(panel.columns)
+    assert not any("crsp" in q.lower() or "ccm" in q.lower() for q in db.queries)
     cached = sorted(p.name for p in (tmp_path / "raw_chunks").glob("*.parquet"))
     assert len(cached) == 3
     assert [c.split("__")[0] for c in cached] == ["fundq_1996_1996", "fundq_1997_1997",
@@ -341,26 +285,6 @@ def test_coerce_declared_dtypes_uses_declarations_not_content():
     assert coerce_declared_dtypes(df.copy(), {})["oancfy"].dtype == df["oancfy"].dtype
 
 
-def test_crsp_link_config_is_validated_like_the_projection():
-    """Every field here is interpolated into SQL from the same trust level as the
-    fundq projection, so it gets the same treatment."""
-    from unittest.mock import patch
-
-    import proforma20q.download as dl
-
-    good = dl.crsp_link_config()
-    assert good["table"] == "crsp.ccmxpf_lnkhist"
-    assert good["impose_link_dates"] is True
-
-    for bad in ({"table": "crsp.lnk; DROP TABLE x"},
-                {"linktype": ["LU", "L'U"]},
-                {"linkprim": ["P", "C; --"]}):
-        cfg = {"universe": {"crsp_link": {**good, **bad}}}
-        with patch.object(dl, "load_task_config", lambda: cfg):
-            with pytest.raises(ValueError):
-                dl.crsp_link_config()
-
-
 def test_chunk_query_is_ordered(tmp_path):
     """Postgres row order is unspecified without ORDER BY, and the input order
     decides which of a duplicate firm-quarter pair survives de-duplication
@@ -371,26 +295,3 @@ def test_chunk_query_is_ordered(tmp_path):
              intermediate_dir=tmp_path, connection=db)
     for q in db.fundq_queries():
         assert "ORDER BY f.gvkey, f.datadate" in q
-
-
-def test_impose_link_dates_is_wired_to_the_config(tmp_path):
-    """task.yaml is the declared source of truth for the sample definition, so a
-    key in it that changes nothing is worse than no key at all."""
-    from unittest.mock import patch
-
-    import proforma20q.download as dl
-
-    comp = pd.DataFrame({"gvkey": ["001", "001"],
-                         "datadate": pd.to_datetime(["2000-03-31", "2010-03-31"]),
-                         "atq": [1.0, 2.0]})
-    link = pd.DataFrame([_link_row("001", 10001, 20001, "1999-01-01", "2005-12-31")])
-
-    assert len(dl.attach_permno(comp, link)) == 1                          # filtered
-    assert len(dl.attach_permno(comp, link, impose_link_dates=False)) == 2  # not
-
-    cfg = load_task_config_copy = dl.load_task_config()
-    import copy
-    cfg = copy.deepcopy(cfg)
-    cfg["universe"]["crsp_link"]["impose_link_dates"] = False
-    with patch.object(dl, "load_task_config", lambda: cfg):
-        assert dl.crsp_link_config()["impose_link_dates"] is False

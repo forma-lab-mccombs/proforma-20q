@@ -10,7 +10,7 @@ is a superset of it. So the Full sample is exactly::
     (truth-finite == the target actual AND the origin baseline both present)
 
 which this script materialises and verifies against the published count
-(327,244,429). It reads the forecast file read-only and streams it in batches.
+(379,859,933). It reads the forecast file read-only and streams it in batches.
 
 The mask ships in two interchangeable forms (see ``proforma20q evaluate
 --sample-mask``):
@@ -27,8 +27,8 @@ Usage::
 
     python scripts/build_full_sample_mask.py \
         --forecast <...>/forma_fgrid__pf_full__test__predictions.parquet \
-        --truth    data/processed/tabular_test__pf_full__r13_node_optionD_indfe_val8.parquet \
-        --out      results/masks --keys --expect 327244429
+        --truth    data/processed/tabular_test__pf_full__r14_node_optionD_indfe_val8.parquet \
+        --out      results/masks --keys --expect 379859933
 
 The keys form can also be produced from the already-published bit array, without
 the forecast (which is deferred to publication) --- the only other input is the
@@ -37,7 +37,7 @@ canonical ``tabular_test`` the mask was built against::
     python scripts/build_full_sample_mask.py \
         --from-bits data/artifacts/full_sample_mask_bits.npy \
         --truth     <canonical tabular_test>.parquet \
-        --out       data/artifacts --expect 327244429
+        --out       data/artifacts --expect 379859933
 """
 from __future__ import annotations
 
@@ -177,7 +177,7 @@ def main(argv=None) -> int:
                     help="also write full_sample_grid_rows.parquet -- the canonical row "
                          "index the bit array is a bitmap over, which lets a "
                          "vintage-drifted rebuild use the mask (evaluate --grid-rows)")
-    ap.add_argument("--expect", type=int, default=None, help="assert the cell count (e.g. 327244429)")
+    ap.add_argument("--expect", type=int, default=None, help="assert the cell count (e.g. 379859933)")
     args = ap.parse_args(argv)
 
     out = Path(args.out)
@@ -200,7 +200,7 @@ def main(argv=None) -> int:
         print(f"wrote {bits_path} ({n:,} cells)  md5={md5}")
     # `--from-bits` exists to produce the keys form, so it implies --keys -- but not
     # when the caller asked only for the row index. Materializing keys is one row per
-    # SET CELL (327M for the published mask, tens of GB in RAM); do not make someone
+    # SET CELL (380M for the published mask, tens of GB in RAM); do not make someone
     # pay that to obtain a 1.9 MB index.
     if args.keys or (args.from_bits and not args.grid_rows):
         keys_path = out / "full_sample_mask_keys.parquet"

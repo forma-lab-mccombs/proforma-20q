@@ -260,7 +260,7 @@ def evaluate_forecasts(
             horizon`` keys (aliases accepted). Only cells whose key is in the mask
             are scored; every metric is then computed on ``mask INTERSECT the
             all-models common sample``. Reproduces a paper's pooled column (e.g.
-            the 327.2M-cell Full sample = the binding model's coverage) without
+            the 379.9M-cell Full sample = the binding model's coverage) without
             needing that model's forecast. Keys off-grid are ignored.
         grid_rows: optional canonical row index (frame or parquet path of
             ``firm, origin`` in canonical grid order) that makes a *grid-aligned*

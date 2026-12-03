@@ -84,7 +84,7 @@ def cmd_build(args) -> int:
     if not raw_path.exists():
         if not args.wrds_user:
             print(f"Raw panel not found at {raw_path}. Provide --wrds-user to download it "
-                  f"first, or point --raw at an existing compustat_with_permno.parquet.",
+                  f"first, or point --raw at an existing compustat_fundq.parquet.",
                   file=sys.stderr)
             return 2
         from .download import download
@@ -112,7 +112,7 @@ def cmd_build(args) -> int:
         from .gated import GatedArtifactError
         # `--tag` names the OUTPUT dataset; the canonical statistics are a fixed
         # published artifact. Only look for a tag-specific one if it exists,
-        # otherwise pin the published R13 set -- building a differently-tagged
+        # otherwise pin the published R14 set -- building a differently-tagged
         # dataset in the published target space is a legitimate thing to want.
         # The statistics are Compustat-derived and therefore gated rather than
         # bundled; this downloads and md5-verifies them on first use.
@@ -383,12 +383,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     b = sub.add_parser("build", help="download (if needed) + process + verify checksums")
     b.add_argument("--wrds-user", default=None, help="download raw first if not present")
-    b.add_argument("--raw", default="data/raw/compustat_with_permno.parquet")
+    b.add_argument("--raw", default="data/raw/compustat_fundq.parquet")
     b.add_argument("--out", default="data/processed")
-    b.add_argument("--tag", default=None, help="dataset tag (default: canonical R13 tag)")
+    b.add_argument("--tag", default=None, help="dataset tag (default: canonical R14 tag)")
     b.add_argument("--reg-stats", default="canonical",
                    help="which regularization statistics define the TARGET SPACE. "
-                        "'canonical' (default) pins the published R13 statistics, so your "
+                        "'canonical' (default) pins the published R14 statistics, so your "
                         "targets match the leaderboard's; 'estimate' re-estimates them from "
                         "your own train split, which produces a DIFFERENT ground truth and "
                         "non-comparable scores; or a path to a regularization_stats parquet")
@@ -423,7 +423,7 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--sample-mask", default=None,
                    help="restrict scoring to a pooled-sample mask (parquet of firm/target/"
                         "origin/horizon keys, or the grid-aligned .npy bit array), e.g. "
-                        "the paper's Full 327.2M-cell sample")
+                        "the paper's Full 379.9M-cell sample")
     e.add_argument("--grid-rows", default=None,
                    help="canonical row index (full_sample_grid_rows.parquet) that lets a "
                         "grid-aligned --sample-mask apply to a vintage-drifted rebuild; "

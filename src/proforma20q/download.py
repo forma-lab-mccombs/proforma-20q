@@ -1,9 +1,15 @@
 """WRDS download for the ProForma-20Q raw panel.
 
 Faithful port of the Forma research repo's ``data_collection/data_download.py``.
-Produces ``compustat_with_permno.parquet`` -- Compustat Fundamentals Quarterly
-(``comp.fundq``) with SIC/NAICS industry codes and a CRSP ``permno`` attached,
+Produces ``compustat_fundq.parquet`` -- Compustat Fundamentals Quarterly
+(``comp.fundq``) with SIC/NAICS industry codes from ``comp.co_industry``,
 financial firms (SIC 6000-6999) excluded.
+
+There is no CRSP dependency. Up to R13 the panel was also merged with the
+CRSP-Compustat link table and linked firms were trimmed to their link windows
+(written as ``compustat_with_permno.parquet``). R14 drops that trim (Forma
+research repo #286): it removed ~15% of the pull for reasons unrelated to
+Compustat data quality, and nothing downstream read the CRSP columns.
 
 NOTHING here is distributed with the benchmark: WRDS/Compustat credentials and
 license are the user's responsibility (see README). The ``wrds`` client is an
@@ -23,7 +29,6 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
-from pandas.tseries.offsets import MonthEnd
 
 from .build import required_raw_columns
 from .config import load_task_config
@@ -33,46 +38,15 @@ from .config import load_task_config
 # feature_sets.yaml -- not an attacker -- the realistic way something else
 # arrives here; either way it must not become part of the query.
 _IDENTIFIER = re.compile(r"[a-z_][a-z0-9_]*\Z")
-# `schema.table`, and the short alphanumeric codes of the CCM link columns.
-_QUALIFIED_NAME = re.compile(r"[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)?\Z")
-_LINK_CODE = re.compile(r"[A-Za-z0-9]{1,4}\Z")
 
 # Canonical Compustat query filters (configs/task.yaml -> universe).
 _COMPUSTAT_FILTERS = {"indfmt": "INDL", "datafmt": "STD", "consol": "C", "popsrc": "D"}
-# CRSP link filters. These are part of the SAMPLE DEFINITION (linked firms are
-# trimmed to their link windows; firms with no CCM link -- 29% of the canonical
-# panel -- are retained in full with NaN permno), so the authoritative copy
-# lives in task.yaml under `universe.crsp_link`. These constants are the
-# fallback for a task.yaml that predates that block.
-_CCM_LINKTYPE = ("LU", "LC")
-_CCM_LINKPRIM = ("P", "C")
-_CCM_TABLE = "crsp.ccmxpf_lnkhist"
 
-
-def crsp_link_config() -> dict:
-    """The CRSP link filter, from ``task.yaml`` (falling back to the constants).
-
-    Validated on the way out for the same reason the fundq projection is: every
-    field here is interpolated into SQL, and a typo in ``task.yaml`` -- not an
-    attacker -- is the realistic way something unexpected arrives. A clear config
-    error beats a confusing Postgres one.
-    """
-    cfg = load_task_config().get("universe", {}).get("crsp_link", {}) or {}
-    table = str(cfg.get("table", _CCM_TABLE))
-    if not _QUALIFIED_NAME.match(table):
-        raise ValueError(
-            f"universe.crsp_link.table is not a plain [schema.]table name: {table!r}")
-    out = {
-        "table": table,
-        "linktype": tuple(cfg.get("linktype", _CCM_LINKTYPE)),
-        "linkprim": tuple(cfg.get("linkprim", _CCM_LINKPRIM)),
-        "impose_link_dates": bool(cfg.get("impose_link_dates", True)),
-    }
-    for field in ("linktype", "linkprim"):
-        bad = [v for v in out[field] if not _LINK_CODE.match(str(v))]
-        if bad:
-            raise ValueError(f"universe.crsp_link.{field} has non-code value(s): {bad}")
-    return out
+# The raw panel's file name. The pre-R14 name belongs to the CRSP-link-trimmed
+# panel; `build` refuses that panel (it carries `permno`), so the two can never
+# be mistaken for one another.
+RAW_PANEL_NAME = "compustat_fundq.parquet"
+LEGACY_RAW_PANEL_NAME = "compustat_with_permno.parquet"
 
 # Postgres declared type -> the dtype a fully-populated column would arrive as.
 _PG_NUMERIC = ("double precision", "real", "numeric", "decimal",
@@ -244,7 +218,7 @@ def download(
     chunk_years: int | None = 1,
     columns: list[str] | None = None,
 ) -> Path:
-    """Download the raw Compustat+permno panel from WRDS.
+    """Download the raw Compustat panel (``comp.fundq`` + SIC/NAICS) from WRDS.
 
     Args:
         wrds_username: WRDS username. The password is read from ``~/.pgpass`` (or
@@ -256,7 +230,7 @@ def download(
             credentials and connecting a *second* time, which is precisely the
             hazard, so the single-attempt entry point is used instead. If it
             fails, stop and ask a human -- do not re-run in a loop.
-        out_dir: directory for the final ``compustat_with_permno.parquet``.
+        out_dir: directory for the final ``compustat_fundq.parquet``.
         start_year / end_year: calendar download window (defaults from
             ``task.yaml``: 1970-2024).
         intermediate_dir: directory for intermediate pulls. Per-chunk fundq
@@ -267,8 +241,8 @@ def download(
             call and reused for every chunk.
         chunk_years: pull ``comp.fundq`` in windows of this many calendar years
             (default 1). Chunking yields the same row *set* as the one-shot pull
-            -- ``co_industry`` and the CCM link table are fetched in full either
-            way and every downstream step runs on the concatenated panel -- and
+            -- ``co_industry`` is fetched in full either way and every
+            downstream step runs on the concatenated panel -- and
             it makes an interrupted pull resumable, which matters for a ~1 hour
             job behind a 2FA prompt. It does NOT reduce peak memory: the chunks
             are concatenated in memory, so the peak is ~2x the assembled panel
@@ -280,7 +254,7 @@ def download(
             over 1970-2024 -- it does not complete on an ordinary machine).
 
     Returns:
-        Path to the written ``compustat_with_permno.parquet``.
+        Path to the written ``compustat_fundq.parquet``.
     """
     task = load_task_config()
     uni = task["universe"]
@@ -418,72 +392,11 @@ def download(
             n0 = len(compustat_df)
             compustat_df = compustat_df[keep]
             print(f"Sector filter SIC [{rng['start']},{rng['end']}]: {n0} -> {len(compustat_df)}")
-
-        # -- CRSP-Compustat link table --
-        # Part of the sample definition: the merge below trims LINKED firms to
-        # their link windows, while firms with no CCM link survive in full with
-        # NaN permno (29% of the canonical panel). See
-        # task.yaml -> universe.crsp_link.
-        link_cfg = crsp_link_config()
-        print(f"Downloading CRSP-Compustat link table ({link_cfg['table']}, "
-              f"linktype {'/'.join(link_cfg['linktype'])}, "
-              f"linkprim {'/'.join(link_cfg['linkprim'])})...")
-        lt = "', '".join(link_cfg["linktype"])
-        lp = "', '".join(link_cfg["linkprim"])
-        link_df = db.raw_sql(f"""
-            SELECT *
-            FROM {link_cfg['table']}
-            WHERE linktype IN ('{lt}') AND linkprim IN ('{lp}')
-        """)
     finally:
         if close_db:
             db.close()
 
-    # -- Merge link -> permno, imposing link date ranges --
-    print("Merging link table to attach permno...")
-    ccm = attach_permno(compustat_df, link_df,
-                        impose_link_dates=link_cfg["impose_link_dates"])
-
-    out_path = out_dir / "compustat_with_permno.parquet"
-    ccm.to_parquet(out_path, index=False, engine="fastparquet")
-    print(f"Wrote {len(ccm):,} rows -> {out_path}")
+    out_path = out_dir / RAW_PANEL_NAME
+    compustat_df.to_parquet(out_path, index=False, engine="fastparquet")
+    print(f"Wrote {len(compustat_df):,} rows -> {out_path}")
     return out_path
-
-
-def attach_permno(compustat_df: pd.DataFrame, link_df: pd.DataFrame,
-                  *, impose_link_dates: bool = True) -> pd.DataFrame:
-    """Attach CRSP ``permno`` / ``permco`` to the Compustat panel via the CCM link
-    table, imposing link date ranges.
-
-    Faithful port of the research repo's ``data_download.py`` Step 9: a left join
-    on ``gvkey`` followed by keeping only rows whose ``datadate`` falls inside the
-    link's ``[linkdt, linkenddt]`` window (missing endpoints -> open on that side,
-    so gvkeys with no link survive with NaN permno). Adds ``jdate`` (datadate
-    month-end) and ``year``; drops the link bookkeeping columns and renames
-    ``lpermno`` / ``lpermco`` -> ``permno`` / ``permco``.
-    """
-    compustat_df = compustat_df.copy()
-    link_df = link_df.copy()
-    compustat_df["gvkey"] = compustat_df["gvkey"].astype(str)
-    link_df["gvkey"] = link_df["gvkey"].astype(str)
-    merged = pd.merge(compustat_df, link_df, on="gvkey", how="left")
-    merged["datadate"] = pd.to_datetime(merged["datadate"])
-    merged["linkdt"] = pd.to_datetime(merged["linkdt"]).fillna(pd.Timestamp.min)
-    merged["linkenddt"] = pd.to_datetime(merged["linkenddt"]).fillna(pd.Timestamp.max)
-    merged["jdate"] = merged["datadate"] + MonthEnd(0)
-    merged["year"] = merged["datadate"].dt.year
-    if impose_link_dates:
-        ccm = merged[(merged["datadate"] >= merged["linkdt"])
-                     & (merged["datadate"] <= merged["linkenddt"])]
-    else:
-        # Configurable because task.yaml is the declared source of truth for the
-        # sample definition, but this is not a tuning knob: the date window is
-        # what makes the merge a FILTER rather than an enrichment, and dropping
-        # it yields a different, larger universe than the published one.
-        print("  WARNING: universe.crsp_link.impose_link_dates is false -- link "
-              "date windows are NOT applied. The resulting sample is NOT the "
-              "published one and its scores are not comparable.")
-        ccm = merged
-    ccm = ccm.drop(columns=["linktype", "linkdt", "linkenddt", "linkprim"])
-    ccm = ccm.rename(columns={"lpermno": "permno", "lpermco": "permco"})
-    return ccm

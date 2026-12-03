@@ -35,21 +35,21 @@ Notes:
 ## How big a submission is
 
 Plan for the size before you write the file. On the canonical build the test
-split has **352,962 firm-quarters** (the count `checksums.json` pins and the
+split has **395,535 firm-quarters** (the count `checksums.json` pins and the
 shipped Full-sample mask is sized to), so **full coverage is**
 
 ```
-352,962 origins × 78 targets × 20 horizons = 550,620,720 rows
+395,535 origins × 78 targets × 20 horizons = 617,034,600 rows
 ```
 
 Your own rebuild will differ slightly from this: Compustat is revised, so a
-fresh pull drifts by vintage. Measured against one real later pull: 1,330
-canonical test rows gone, 474 new, net −856 (0.24%). Treat the numbers above as
+fresh pull drifts by vintage. Measured against a pull five months newer than
+the canonical one: 127 canonical test rows gone, 1 new, net −126 (0.03%). Treat the numbers above as
 canonical sizing figures, not as a target your build must hit — the evaluator
 scores on the common sample either way.
 
-Measured: **3.54 GB on disk** for the point track (float32 predictions; add
-~2 GB if you carry `sigma`), and **~73 GB as a single in-memory frame** — the
+Measured: **~3.2 GB on disk** for the point track (float32 predictions; add
+~2 GB if you carry `sigma`), and **~81 GB as a single in-memory frame** — the
 `firm` and `target` string columns cost ~112 of the 132 bytes per row. Building
 it as one frame raises `ArrayMemoryError` well before that on an ordinary
 machine. Partial coverage is allowed (missing
@@ -62,7 +62,7 @@ iterable of submission-schema frames — typically one per `(target, horizon)` �
 validates each and appends it as a parquet row-group, so the forecast itself is
 never held in memory; what you pay for is your own model state plus a ~4M-row
 write buffer (a few hundred MB). Measured end to end, the shipped `naive` and
-`fade` baselines write their full 550,620,720-row forecasts at **11.2 GB peak**,
+`fade` baselines write their full 617,034,600-row forecasts at **10.4 GB peak**,
 nearly all of which is the tabular splits they read, not the forecast they
 write:
 
@@ -93,9 +93,9 @@ Two properties worth knowing:
   is written, so a run that dies at block 1,400 of 1,560 cannot leave a
   well-formed parquet that would score as an intentional partial-coverage entry.
 - **`validate` and `evaluate` both stream the finished file row-group by
-  row-group** — neither loads it, since ~550M rows is ~73 GB as a frame,
+  row-group** — neither loads it, since ~617M rows is ~81 GB as a frame,
   dominated by the `firm` and `target` string columns. Measured: scoring a
-  full-scale submission against the canonical truth takes **7.3 min at 12.2 GB
+  full-scale submission against the canonical truth takes **3.9 min at 13.0 GB
   peak**. `validate` checks every row-group in full but does **not** detect
   duplicate keys that span two row-groups; a writer that emits one row-group per
   `(target, horizon)` cannot produce them.

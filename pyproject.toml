@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "proforma-20q"
-version = "0.1.0"
+version = "0.2.0"
 description = "ProForma-20Q: a benchmark for joint probabilistic forecasting of complete quarterly financial statements at horizons 1-20 quarters."
 readme = "README.md"
 requires-python = ">=3.10"

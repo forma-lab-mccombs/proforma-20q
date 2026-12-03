@@ -1,8 +1,8 @@
 """The ProForma-20Q data build.
 
-Turns the raw WRDS panel (``compustat_with_permno.parquet``) into the benchmark
+Turns the raw WRDS panel (``compustat_fundq.parquet``) into the benchmark
 artifacts. Faithful port of the Forma research repo's ``src/data`` pipeline;
-every numeric constant, column name, and split rule matches the canonical R13
+every numeric constant, column name, and split rule matches the canonical R14
 build so a rebuild reproduces the paper's data environment.
 
 Two views are produced (ship both):
@@ -38,7 +38,8 @@ import pandas as pd
 import yaml
 from scipy.linalg import eigh
 
-from .config import CONFIG_DIR, feature_set_items, load_ff48_ranges, load_task_config
+from .config import (CANONICAL_TAG, CONFIG_DIR, feature_set_items, load_ff48_ranges,
+                     load_task_config)
 from .transforms import transform
 
 # ---------------------------------------------------------------------------
@@ -115,8 +116,8 @@ def required_raw_columns(feature_set: str | None = None, *,
     * the ``{base}y`` fiscal-YTD sources behind every ``{base}q`` item,
     * the scaling inputs, the Compustat keys, the fiscal-calendar fields YTD
       de-cumulation needs, and the descriptive metadata,
-    * with ``include_attached``, the industry / CRSP-link columns that
-      :func:`~proforma20q.download.download` attaches from other tables.
+    * with ``include_attached``, the industry columns that
+      :func:`~proforma20q.download.download` attaches from ``comp.co_industry``.
 
     ``prefer_ytd_source`` drops the ``{base}q`` form of any item that has a
     ``{base}y`` source -- ``convert_ytd_to_quarterly`` overwrites ``{base}q``
@@ -158,10 +159,10 @@ def required_raw_columns(feature_set: str | None = None, *,
     wanted.extend(["gvkey", "datadate", "fyearq", "fqtr", "tic", "conm",
                    "indfmt", "datafmt", "consol", "popsrc"])
     if include_attached:
-        # not from fundq: sich/naicsh come from comp.co_industry, permno/permco
-        # from the CCM link table. `sich` is load-bearing -- it drives both the
-        # financial-sector exclusion and the FF48 industry map.
-        wanted.extend(["sich", "naicsh", "permno", "permco"])
+        # not from fundq: sich/naicsh come from comp.co_industry. `sich` is
+        # load-bearing -- it drives both the financial-sector exclusion and the
+        # FF48 industry map.
+        wanted.extend(["sich", "naicsh"])
 
     seen: set[str] = set()
     out: list[str] = []
@@ -279,16 +280,49 @@ def compute_scale(df: pd.DataFrame, scaling_cfg: dict) -> pd.Series:
 # ---------------------------------------------------------------------------
 # Regularization statistics (port of scaling.create_regularization_stats)
 # ---------------------------------------------------------------------------
-def calculate_k(vals: pd.Series) -> float:
-    """k such that ``asinh(vals * k)`` has (pandas/Fisher) kurtosis nearest 3.0.
-    Sweeps ``logspace(-2, 3, 250)``; defaults to 1.0."""
+# The asinh-k target, as TOTAL (Pearson) kurtosis: normal = 3. pandas'
+# ``Series.kurtosis()`` returns EXCESS (Fisher) kurtosis, so the target is
+# converted to that scale before comparing. Up to R13 the comparison was
+# against 3.0 on the excess scale, i.e. TOTAL kurtosis 6 -- a Fisher/Pearson
+# slip fixed for R14 (Forma research repo #285). ``task.yaml`` pins the value
+# under ``feature_engineering.k_target_total_kurtosis``.
+DEFAULT_K_TARGET_TOTAL_KURTOSIS = 3.0
+K_TARGET_TOTAL_KURTOSIS_KEY = "k_target_total_kurtosis"
+
+
+def k_target_total_kurtosis(fe_cfg: dict) -> float:
+    """The TOTAL-kurtosis target from a ``feature_engineering`` block, validated.
+
+    Total kurtosis is >= 1 for every distribution, so a value <= 1 is almost
+    certainly an EXCESS-scale number typed into a TOTAL-scale knob."""
+    val = fe_cfg.get(K_TARGET_TOTAL_KURTOSIS_KEY, DEFAULT_K_TARGET_TOTAL_KURTOSIS)
+    try:
+        val = float(val)
+    except (TypeError, ValueError):
+        raise ValueError(f"{K_TARGET_TOTAL_KURTOSIS_KEY} must be a number (TOTAL/"
+                         f"Pearson kurtosis, normal = 3), got {val!r}") from None
+    if not np.isfinite(val) or val <= 1.0:
+        raise ValueError(f"{K_TARGET_TOTAL_KURTOSIS_KEY}={val!r} is not a TOTAL "
+                         "kurtosis (those are > 1; normal = 3). An EXCESS-scale "
+                         "value must have 3 added.")
+    return val
+
+
+def calculate_k(vals: pd.Series,
+                target_total_kurtosis: float = DEFAULT_K_TARGET_TOTAL_KURTOSIS) -> float:
+    """k such that ``asinh(vals * k)`` has TOTAL kurtosis nearest the target.
+
+    Sweeps ``logspace(-2, 3, 250)``; ties keep the smallest k; defaults to 1.0
+    when no grid point yields a finite kurtosis. ``target_total_kurtosis=6.0``
+    reproduces the pre-R14 selection bit-exactly."""
+    target_excess = float(target_total_kurtosis) - 3.0
     best_k, best_diff = 1.0, float("inf")
     for k in np.logspace(-2, 3, num=250):
         kurt = transform(vals, k)
-        kurt = pd.Series(kurt).kurtosis()
+        kurt = pd.Series(kurt).kurtosis()   # pandas: EXCESS (Fisher) kurtosis
         if pd.isna(kurt):
             continue
-        d = abs(kurt - 3.0)
+        d = abs(kurt - target_excess)
         if d < best_diff:
             best_diff, best_k = d, float(k)
     return best_k
@@ -323,6 +357,7 @@ def create_regularization_stats(
     mu_c = (fe_cfg["reg_mu_scale_lag"], list(fe_cfg["reg_mu_feature_lags"]))
     sig_c = (fe_cfg["reg_sig_scale_lag"], list(fe_cfg["reg_sig_feature_lags"]))
     k_c = (fe_cfg["reg_k_scale_lag"], list(fe_cfg["reg_k_feature_lags"]))
+    k_target = k_target_total_kurtosis(fe_cfg)
 
     df = df.copy()
     df[qcol] = pd.to_datetime(df[qcol])
@@ -336,7 +371,7 @@ def create_regularization_stats(
             if fdf.empty:
                 continue
             train = fdf.loc[fdf[qcol] <= train_cutoff, col]
-            k_val = calculate_k(train if not train.empty else fdf[col])
+            k_val = calculate_k(train if not train.empty else fdf[col], k_target)
             fdf = fdf.assign(t=transform(fdf[col], k_val))
             qs = fdf.groupby(qcol)["t"].agg(["mean", "std"]).reset_index()
             qs = qs.rename(columns={"mean": "mu_raw", "std": "sigma_raw"})
@@ -351,7 +386,7 @@ def create_regularization_stats(
                 train_k = k_pool["r"]
             if train_k.empty:
                 continue
-            k_val = calculate_k(train_k)
+            k_val = calculate_k(train_k, k_target)
             mu_pool = k_pool.copy() if mu_c == k_c else _chain_pool(fdf, col, firm_col, qcol, *mu_c)
             mu_pool["t"] = transform(mu_pool["r"], k_val)
             mu_q = mu_pool.groupby(qcol)["t"].mean().reset_index(name="mu_raw")
@@ -1123,11 +1158,12 @@ def read_id_maps(processed_dir, suffix: str) -> dict[str, pd.DataFrame]:
     return out
 
 
-# The canonical 2026-06-05 build's firm universe (README: 41,595 firms). The
-# gvkey universe drifts with the Compustat vintage (a 7-week-newer pull
-# measured 41,601), so unlike the account/industry maps the firm map has no
-# exact pin -- only a count with a drift tolerance, plus the ordering rule.
-CANONICAL_N_FIRMS = 41_595
+# The canonical R14 build's firm universe (README: 43,388 firms; the untrimmed
+# Sep-2025 comp.fundq panel after the financial-sector exclusion). The gvkey
+# universe drifts with the Compustat vintage, so unlike the account/industry
+# maps the firm map has no exact pin -- only a count with a drift tolerance,
+# plus the ordering rule.
+CANONICAL_N_FIRMS = 43_388
 
 
 def verify_id_maps(processed_dir, suffix: str, reference_dir=None, *,
@@ -1273,6 +1309,28 @@ def split_tuple(df, train_end_year, val_end_year, pre_quarters):
 # ---------------------------------------------------------------------------
 # Orchestrator
 # ---------------------------------------------------------------------------
+# Columns only a CRSP-link merge attaches. A panel carrying any of them is the
+# pre-R14 link-window-trimmed panel (``compustat_with_permno.parquet``), which
+# lacks the pre-IPO, private-period and post-delisting quarters of linked firms
+# (292,812 firm-quarters on the canonical vintage) and duplicates multiply-linked
+# rows. Built against the R14 statistics it would be a different universe that
+# still *looks* canonical, so it is refused rather than warned about.
+CRSP_LINK_COLUMNS = ("permno", "permco", "lpermno", "lpermco", "linkdt",
+                     "linkenddt", "linktype", "linkprim", "liid")
+
+
+def check_untrimmed_panel(columns, raw_path="raw panel") -> None:
+    """Raise if ``columns`` (of a raw panel) carry CRSP link-merge columns."""
+    found = sorted({c for c in columns if str(c).lower() in CRSP_LINK_COLUMNS})
+    if found:
+        raise ValueError(
+            f"{raw_path} carries CRSP link columns ({', '.join(found)}): it is the "
+            "pre-R14 CRSP-link-window-trimmed panel (compustat_with_permno.parquet). "
+            "From R14 the benchmark universe is untrimmed comp.fundq + "
+            "comp.co_industry; re-run `proforma20q download` to write "
+            "compustat_fundq.parquet, or drop the trim before building.")
+
+
 def build(
     raw_path,
     out_dir="data/processed",
@@ -1285,9 +1343,11 @@ def build(
     """Build the ProForma-20Q artifacts from the raw WRDS panel.
 
     Args:
-        raw_path: path to ``compustat_with_permno.parquet``.
+        raw_path: path to ``compustat_fundq.parquet`` (the untrimmed panel;
+            a pre-R14 CRSP-link-trimmed panel is refused -- see
+            :func:`check_untrimmed_panel`).
         out_dir: output directory for the processed artifacts.
-        dataset_tag: dataset tag (default from ``task.yaml`` -> the R13 tag).
+        dataset_tag: dataset tag (default: the canonical R14 tag).
         which: which views to build (``"tabular"``, ``"tuple"``).
         reg_stats: optional FROZEN regularization statistics to normalize against
             instead of re-estimating them from this panel -- a path to a
@@ -1307,7 +1367,7 @@ def build(
     fe = task["feature_engineering"]  # imputation stays nested under fe["imputation"]
     splits = task["splits"]
     scaling_cfg = task["scaling"]
-    dataset_tag = dataset_tag if dataset_tag is not None else "r13_node_optionD_indfe_val8"
+    dataset_tag = dataset_tag if dataset_tag is not None else CANONICAL_TAG
     suffix = dataset_suffix(feature_set, dataset_tag)
     log = print if verbose else (lambda *a, **k: None)
 
@@ -1319,6 +1379,7 @@ def build(
     # on EVERY build, not just at download time.
     import fastparquet  # noqa: PLC0415 - engine is already a hard dependency
     available = list(fastparquet.ParquetFile(str(raw_path)).columns)
+    check_untrimmed_panel(available, raw_path)
     # A panel may already carry the post-rename spellings (a third-party or
     # re-saved panel); ask for whichever form the file actually has, never both,
     # since renaming onto an existing column would duplicate it.

@@ -9,7 +9,7 @@ abstract: >-
   the data build, splits, targets, regularization transform, evaluation protocol,
   submission format, and reference baselines -- but no data and no model.
 type: software
-version: 0.1.0
+version: 0.2.0
 license: Apache-2.0
 repository-code: "https://github.com/forma-lab-mccombs/proforma-20q"
 keywords:
