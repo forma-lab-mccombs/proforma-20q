@@ -51,11 +51,13 @@ applies the filters itself. If they are absent it cannot, and says so --
 de-duplication would then keep whichever variant happened to sort last, which is
 an artefact of your query's row order, not a property of the data.
 
-Rows outside the benchmark's own sample (the SIC 6000-6999 financial exclusion,
-the CRSP link windows) are NOT removed. They are harmless -- the merge is an
-inner join, so firm-quarters the forecasts do not cover simply do not match --
-and removing them would need CRSP data this script does not ask for. The closing
-firm/quarter counts therefore describe this file, not the mergeable panel.
+Rows outside the benchmark's own sample (e.g. the SIC 6000-6999 financial
+exclusion, or quarters without a valid size deflator) are NOT removed. They are
+harmless -- the merge is an inner join, so firm-quarters the forecasts do not
+cover simply do not match. (Since R14 the benchmark applies no CRSP link-window
+trim, so a plain comp.fundq pull has no CRSP-defined rows to remove.) The
+closing firm/quarter counts therefore describe this file, not the mergeable
+panel.
 
 KEYS. ``quarter`` in the release is ``datadate`` snapped to CALENDAR quarter end
 (``datadate.dt.to_period('Q').dt.end_time``). Merge the forecast's

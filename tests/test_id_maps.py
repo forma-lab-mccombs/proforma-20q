@@ -21,7 +21,7 @@ from proforma20q.build import (
 )
 from proforma20q.config import canonical_id_map_path, load_ff48_ranges
 
-SUFFIX = "pf_full__r13_node_optionD_indfe_val8"
+SUFFIX = "pf_full__r14_node_optionD_indfe_val8"
 
 
 def _canonical_firm_map() -> dict[str, int]:
@@ -246,7 +246,7 @@ def test_report_drift_fails_on_permuted_id_maps_even_when_stats_pass(tmp_path):
     # include_column_stats=True: this test needs a self-contained reference to
     # compare against, and the shipped shape gets its statistics from the gate.
     write_checksums(proc, SUFFIX, out_path=out, include_column_stats=True,
-                    download_date="2026-07-02", task_version="r13")
+                    download_date="2026-07-02", task_version="r14")
     published = json.loads(out.read_text(encoding="utf-8"))
 
     # canonical-ordering maps: verdict is PASS

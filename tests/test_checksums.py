@@ -20,7 +20,7 @@ from proforma20q.checksums import (
 )
 from proforma20q.schema import PARQUET_ENGINE
 
-SUFFIX = "pf_full__r13_node_optionD_indfe_val8"
+SUFFIX = "pf_full__r14_node_optionD_indfe_val8"
 
 
 def _tabular_frame(seed: int) -> pd.DataFrame:
@@ -56,11 +56,11 @@ def test_write_verify_roundtrip(tmp_path):
     out = tmp_path / "checksums.json"
 
     write_checksums(proc, SUFFIX, out_path=out, include_column_stats=True,
-                    download_date="2026-07-02", task_version="r13")
+                    download_date="2026-07-02", task_version="r14")
     rec = json.loads(out.read_text(encoding="utf-8"))
     assert rec["_status"] == "populated"
     assert rec["download_date"] == "2026-07-02"
-    assert rec["task_version"] == "r13"
+    assert rec["task_version"] == "r14"
     assert rec["suffix"] == SUFFIX
     assert rec["artifacts"], "artifacts should be populated"
     assert any(name.startswith("tabular_") and "column_md5" in e
@@ -87,11 +87,11 @@ def test_download_date_preserved_on_rerun(tmp_path):
     _make_processed(proc)
     out = tmp_path / "checksums.json"
 
-    write_checksums(proc, SUFFIX, out_path=out, download_date="2026-07-02", task_version="r13")
+    write_checksums(proc, SUFFIX, out_path=out, download_date="2026-07-02", task_version="r14")
     write_checksums(proc, SUFFIX, out_path=out)  # no date/version passed
     rec = json.loads(out.read_text(encoding="utf-8"))
     assert rec["download_date"] == "2026-07-02"
-    assert rec["task_version"] == "r13"
+    assert rec["task_version"] == "r14"
 
 
 def test_column_stats_source_preserved_on_rerun(tmp_path, capsys):
@@ -108,7 +108,7 @@ def test_column_stats_source_preserved_on_rerun(tmp_path, capsys):
     out = tmp_path / "checksums.json"
 
     write_checksums(proc, SUFFIX, out_path=out, include_column_stats=True,
-                    download_date="2026-07-02", task_version="r13",
+                    download_date="2026-07-02", task_version="r14",
                     column_stats_source="computed from X")
     assert json.loads(out.read_text(encoding="utf-8"))[
         "_column_stats_source"] == "computed from X"
@@ -130,7 +130,7 @@ def test_drift_empty_processed_reports_all_missing(tmp_path):
     ref.mkdir()
     _make_processed(ref)
     out = tmp_path / "checksums.json"
-    write_checksums(ref, SUFFIX, out_path=out, download_date="2026-07-02", task_version="r13")
+    write_checksums(ref, SUFFIX, out_path=out, download_date="2026-07-02", task_version="r14")
     published = json.loads(out.read_text(encoding="utf-8"))
 
     empty = tmp_path / "processed"
@@ -150,7 +150,7 @@ def test_drift_partial_build_mixes_missing_and_reported(tmp_path):
     _make_processed(ref)
     out = tmp_path / "checksums.json"
     write_checksums(ref, SUFFIX, out_path=out, include_column_stats=True,
-                    download_date="2026-07-02", task_version="r13")
+                    download_date="2026-07-02", task_version="r14")
     published = json.loads(out.read_text(encoding="utf-8"))
 
     proc = tmp_path / "processed"
@@ -202,7 +202,7 @@ def test_drift_refuses_to_compare_a_differently_tagged_build(tmp_path):
     ref.mkdir()
     _make_processed(ref)
     out = tmp_path / "checksums.json"
-    write_checksums(ref, SUFFIX, out_path=out, download_date="2026-07-02", task_version="r13")
+    write_checksums(ref, SUFFIX, out_path=out, download_date="2026-07-02", task_version="r14")
     published = json.loads(out.read_text(encoding="utf-8"))
 
     rep = report_drift(ref, "pf_full__some_other_tag", published=published)
@@ -231,7 +231,7 @@ def test_drift_detects_changed_values(tmp_path):
     _make_processed(proc)
     out = tmp_path / "checksums.json"
     write_checksums(proc, SUFFIX, out_path=out, include_column_stats=True,
-                    download_date="2026-07-02", task_version="r13")
+                    download_date="2026-07-02", task_version="r14")
     published = json.loads(out.read_text(encoding="utf-8"))
 
     # Perturb one column of the test tabular artifact -> a vintage divergence.
@@ -314,7 +314,7 @@ def _published_without_stats(dirpath, tmp_path):
     """
     out = tmp_path / "checksums.json"
     write_checksums(dirpath, SUFFIX, out_path=out,
-                    download_date="2026-07-02", task_version="r13")
+                    download_date="2026-07-02", task_version="r14")
     rec = json.loads(out.read_text(encoding="utf-8"))
     assert all("column_stats" not in e for e in rec["artifacts"].values())
     return rec
@@ -515,7 +515,7 @@ def test_write_checksums_keeps_column_stats_out_of_the_apache_tree(tmp_path):
     _make_processed(proc)
     out = tmp_path / "checksums.json"
     write_checksums(proc, SUFFIX, out_path=out, download_date="2026-07-02",
-                    task_version="r13")
+                    task_version="r14")
     rec = json.loads(out.read_text(encoding="utf-8"))
     assert rec["artifacts"], "the record must still be populated"
     assert all("column_stats" not in e for e in rec["artifacts"].values())

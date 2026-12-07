@@ -16,7 +16,7 @@ The bundle is one file per point-track exhibit of Table 1, plus the
 density-family sidecar, the coverage mask, its row index, and the per-horizon
 calibration series:
 
-* ``forma_fgrid__pf_full__test__predictions.parquet`` -- the canonical R13
+* ``forma_fgrid__pf_full__test__predictions.parquet`` -- the canonical R14
   Forma 5-seed Gaussian mixture forecast (squared-error track). Pool your
   model against it to reproduce the paper's Panel A Full column, or rebuild
   the pooled mask from it with ``scripts/build_full_sample_mask.py``.
@@ -24,26 +24,26 @@ calibration series:
   ``ffnn_large_b50__pf_full__test__predictions.parquet`` -- the two FFNN
   5-seed mixture forecasts (the Panel A comparator rows).
 * ``forma_lap05_fgrid__pf_full__test__predictions.parquet`` -- the canonical
-  R13 Forma Laplace mixture (absolute-error track; the Panel B Full column),
+  R14 Forma Laplace mixture (absolute-error track; the Panel B Full column),
   plus its ``forma_lap05_fgrid__pf_full__test__predictions.nll.json`` family
   sidecar. KEEP THE SIDECAR NEXT TO THE PARQUET: the evaluator resolves the
   density family from ``{stem}.nll.json`` and silently defaults to Gaussian
   when it is missing.
-* ``full_sample_mask_bits.npy`` -- the 327,244,429-cell Full-sample mask
+* ``full_sample_mask_bits.npy`` -- the 379,859,933-cell Full-sample mask
   (grid-aligned packbits; no firm identifiers). Pass to
   ``proforma20q evaluate --sample-mask``.
 * ``full_sample_grid_rows.parquet`` -- the canonical row index (``grid_row,
   firm, origin``) the mask is a bitmap over. Pass alongside the mask as
   ``evaluate --grid-rows`` and the bitmap applies to a vintage-drifted rebuild,
-  matched by ``(firm, origin)`` value. Only 1.9 MB, and it is what keeps
-  reproducing the paper's sample from costing a 3.7 GB forecast download; it
-  cannot be derived from the forecast, which omits 23,970 canonical rows it
+  matched by ``(firm, origin)`` value. Only 2.0 MB, and it is what keeps
+  reproducing the paper's sample from costing a 3.9 GB forecast download; it
+  cannot be derived from the forecast, which omits 16,847 canonical rows it
   never forecast. It carries gvkeys, hence the gate.
 * ``coverage_by_horizon.csv`` -- the per-horizon calibration series behind the
   paper's coverage claim: horizons 1-20 plus a pooled row, with ``mean_pit``,
   ``z2_mixture``, ``crps_mixture`` and central-interval coverage at nominal
   50/80/90/95% for the canonical Forma 5-seed Gaussian mixture. The paper
-  quotes the pooled row (72.6/89.6/93.7/95.8%) and refers to this file for the
+  quotes the pooled row (71.1/88.7/93.2/95.4%) and refers to this file for the
   per-horizon detail. Every model's series lives under its own
   ``calibration/<model>_calibration/`` directory -- this one is
   ``forma_fgrid``; the comparators' are published but not manifested here.
@@ -78,20 +78,19 @@ from proforma20q.gated import (  # noqa: E402
 )
 
 # filename -> md5 (pinned; the mask hash also lives in full_sample_mask.manifest.json).
-# Every digest except `coverage_by_horizon.csv` was verified 2026-07-27 directly
-# over the canonical store, whose MANIFEST.tsv records the same values, and is
-# unchanged by the move to Hugging Face: the published copies are byte-for-byte
-# the files that pass hashed. `coverage_by_horizon.csv` post-dates that pass, so
-# the gated repo is the only thing its pin has ever been checked against.
+# R14. Every digest was computed 2026-11-13 over the exact bytes staged for upload
+# (the forecasts are the same files the paper's R14 pools scored; the mask and
+# row index were rebuilt from the R14 Forma mixture with
+# `build_full_sample_mask.py --expect 379859933`).
 ARTIFACTS: dict[str, str] = {
-    "forma_fgrid__pf_full__test__predictions.parquet": "1820fcc90e71989af558f9d103d6fc31",
-    "ffnn_linear_b50__pf_full__test__predictions.parquet": "e419c8330ff6c9c6396a7d2e04f05c3e",
-    "ffnn_large_b50__pf_full__test__predictions.parquet": "915779a3ff79b6e344d45910ac5e4026",
-    "forma_lap05_fgrid__pf_full__test__predictions.parquet": "1e8b0415905eeac7cf46b052f5c1cbf5",
+    "forma_fgrid__pf_full__test__predictions.parquet": "2994e73f2706eb8aa4a7cfdcd018ee3f",
+    "ffnn_linear_b50__pf_full__test__predictions.parquet": "a6b331f4cc4d65549b79290dc25bfcd3",
+    "ffnn_large_b50__pf_full__test__predictions.parquet": "a7beb7846e5a0f8ce52f23d3c54b342e",
+    "forma_lap05_fgrid__pf_full__test__predictions.parquet": "81c137a3f8ecaa306aabab9009c88d15",
     "forma_lap05_fgrid__pf_full__test__predictions.nll.json": "a3d8659a201a2081dd693a8f0de051c3",
-    "full_sample_mask_bits.npy": "a36008d8dbfeb56992f1049fd543d781",
-    "full_sample_grid_rows.parquet": "adbc2ae6eef7f23b3576af525cfbeeec",
-    "coverage_by_horizon.csv": "a0949f70307cf1d36f3adc212f2f0950",
+    "full_sample_mask_bits.npy": "5a36dd44f5f3b646597bdcce4383662d",
+    "full_sample_grid_rows.parquet": "3a6cfbc9ac515917a439c19cff3302fa",
+    "coverage_by_horizon.csv": "49850752c6aac456c2ecd26890d86972",
 }
 
 # Where each artifact sits inside the repository. For every entry except

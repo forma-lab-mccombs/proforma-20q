@@ -13,7 +13,7 @@ index (test-split membership only) -- nothing from which a firm's reported
 figures can be recovered.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 from .transforms import regularize, de_regularize, transform  # noqa: F401
 

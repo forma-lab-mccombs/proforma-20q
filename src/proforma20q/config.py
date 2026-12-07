@@ -22,16 +22,16 @@ REFERENCE_DIR = Path(__file__).resolve().parent / "reference"
 
 # The published canonical dataset tag. `--tag` names an OUTPUT dataset and is
 # free-form; this is the tag the published regularization statistics belong to.
-CANONICAL_TAG = "r13_node_optionD_indfe_val8"
+CANONICAL_TAG = "r14_node_optionD_indfe_val8"
 
 # The canonical regularization statistics, gated. Published alongside the model
 # weights so the (mu, sigma, k) defining the target space have a single source
 # of truth shared with the trained models. The digest is over the published
-# file, which is content-identical to the copy this package shipped through
-# v0.1 (same 15,000 (feature, quarter) rows, zero difference in mu/sigma/k) but
-# written by a different parquet writer, hence a different md5.
+# R14 file, which is byte-identical to the canonical build's own
+# ``regularization_stats__pf_full__r14_node_optionD_indfe_val8.parquet``
+# (15,076 (feature, quarter) rows; the md5 checksums.json pins too).
 REG_STATS_REMOTE = "reference/regularization_stats.parquet"
-REG_STATS_MD5 = "a4cec0d8254b04cb57e7f543a901fa62"
+REG_STATS_MD5 = "aa853a6a433ffe9d0de74180775507ea"
 
 
 def canonical_reg_stats_path(tag: str = CANONICAL_TAG) -> Path:
@@ -55,7 +55,7 @@ def ensure_canonical_reg_stats(tag: str = CANONICAL_TAG) -> Path:
     ``forma-lab-mccombs/forma`` repository and verifies its md5.
 
     Passing the result (or ``--reg-stats canonical``) to the build pins the
-    target / eval normalization to the published R13 space, so the scored
+    target / eval normalization to the published R14 space, so the scored
     targets are independent of the builder's Compustat vintage and BLAS/LAPACK
     stack. Raises :class:`proforma20q.gated.GatedArtifactError` if the file is
     neither local nor reachable -- never silently re-estimates, because a

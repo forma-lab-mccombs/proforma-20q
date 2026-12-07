@@ -17,8 +17,17 @@ data, train, submit.
 > Forma Non-Commercial Research Licence from gated Hugging Face repositories,
 > and fetched on demand. The gates are automatic. See
 > [Code and data are licensed separately](#code-and-data-are-licensed-separately).
-> WRDS / Compustat / CRSP credentials and license are entirely the user's
+> WRDS / Compustat credentials and license are entirely the user's
 > responsibility.
+
+> **This is the R14 (ICAIF '26 camera-ready) release.** It supersedes R13, the
+> submission-round build. R14 changes the task definition in two places, so
+> **R13 and R14 numbers are not comparable**: the sample is no longer trimmed
+> to CRSP link windows (see [No CRSP link filter](#no-crsp-link-filter)), and
+> the asinh constant `k` now targets total kurtosis 3 (R13 effectively
+> targeted 6). Every pin, artifact and leaderboard number here is R14. The R13
+> release stays available at the `r13` tag of this repository and of the
+> Hugging Face repositories.
 
 ---
 
@@ -80,13 +89,9 @@ access below.
 | WRDS account | all data access, via the [`wrds`](https://pypi.org/project/wrds/) client | **yes** |
 | Compustat Fundamentals Quarterly (`comp.fundq`) | the 78 statement items | **yes** |
 | Compustat `comp.co_industry` | SIC/NAICS → FF48 industry dummies, and the financial-sector exclusion | **yes** |
-| CRSP `crsp.ccmxpf_lnkhist` (CCM link table) | **part of the sample definition** — trims linked firms to their link windows; see [The CRSP link filter](#the-crsp-link-filter) | **yes** |
 
-> **CRSP is not optional.** The link merge trims *linked* firms to their link
-> windows, which is part of the published sample definition (firms with no CCM
-> link are retained in full — see [The CRSP link filter](#the-crsp-link-filter)).
-> Skipping it yields a larger, systematically different universe whose scores
-> are **not comparable** to the leaderboard.
+No CRSP entitlement is needed. Up to R13 the build also merged the CRSP-Compustat
+link table; R14 removed that step (see [No CRSP link filter](#no-crsp-link-filter)).
 
 ### Step 0 — authenticate to WRDS
 
@@ -154,7 +159,7 @@ every real artifact, any leaderboard number, and `report-drift`.
 ```bash
 proforma20q build --wrds-user <your_wrds_user>
 # -> authenticates ONCE (see Step 0; expect a Duo push)
-# -> downloads Compustat+CRSP, processes both views, verifies checksums
+# -> downloads Compustat, processes both views, verifies checksums
 proforma20q report-drift
 # -> the PASS/FAIL vintage-drift verdict (see "Reproducing the canonical build")
 ```
@@ -174,17 +179,29 @@ truth file.
 If you already have the raw panel, skip the download:
 
 ```bash
-proforma20q build --raw data/raw/compustat_with_permno.parquet
+proforma20q build --raw data/raw/compustat_fundq.parquet
 ```
 
-**What it costs.** Measured on the canonical 1970–2024 panel (1,531,703 × 655),
-`--which tabular --reg-stats canonical`, on a 34 GB Windows workstation:
+The build refuses a panel that carries CRSP link columns (`permno`, `permco`,
+…). That is the pre-R14 `compustat_with_permno.parquet`, which is trimmed to link
+windows and so is a different universe. Re-download it, or drop the trim
+yourself before building.
 
-| stage | peak RSS | wall |
+**What it costs.** Measured with `--reg-stats canonical` on a 64 GB Windows
+workstation. The canonical raw panel is 2,001,259 × 649; the build reads 84 of
+those columns, and 1,801,276 rows survive the financial-sector exclusion.
+
+| step | peak RSS | wall |
 |---|---|---|
-| raw load + prep (YTD → computed items → scale) | 4.5 GB | ~20 s |
-| wide-matrix build (1,173,598 × 2,547) | 13.7 GB | ~3 min |
-| writing the three splits (~6.7 GB of parquet) | 20.3 GB | ~12 min |
+| `--which tabular` (canonical panel) | 21.2 GB | 26 min |
+| `--which tuple` (canonical panel) | 19.4 GB | 7.4 min |
+| `--which tabular,tuple`, the default (a 1,944,392-row Feb-2026 pull of the same universe) | 28.7 GB | 19.7 min |
+
+Wall times varied by about a third between runs on the same machine (the two
+rows above are separate runs), so treat them as ~20–35 min for a full build.
+Peak memory was stable. The tabular view's wide matrix alone is 1,342,144 × 2,545 float32 (13.7 GB) before
+the three splits (~7.6 GB of parquet) are written. If memory is tight, build the
+two views in separate runs (`--which tabular`, then `--which tuple`).
 
 The download pulls **82 of `comp.fundq`'s 648 columns** — the ones the benchmark
 consumes — and does it in one-year chunks by default, cached under
@@ -201,7 +218,7 @@ space**, i.e. the ground truth you are scored against. It is not a tuning knob:
 
 | value | meaning |
 |---|---|
-| `canonical` **(default)** | pin the published R13 statistics shipped in `src/proforma20q/reference/`. Your targets are the leaderboard's targets. |
+| `canonical` **(default)** | pin the published R14 statistics (fetched from the gated model repository and md5-verified; see [Code and data are licensed separately](#code-and-data-are-licensed-separately)). Your targets are the leaderboard's targets. |
 | `estimate` | re-estimate `mu`/`sigma`/`k` from *your* panel's train split. A different ground truth — scores are **not comparable** to anything published. |
 | *a path* | pin an explicit `regularization_stats__*.parquet`. |
 
@@ -214,36 +231,30 @@ regardless.) Two researchers both "following the README" would otherwise score
 against different truth and produce non-comparable numbers, which is why the
 default is pinned and the build prints which space it used.
 
-### The CRSP link filter
+### No CRSP link filter
 
-`download` merges the CRSP-Compustat link table (`crsp.ccmxpf_lnkhist`,
-`linktype ∈ {LU, LC}`, `linkprim ∈ {P, C}`). **This is part of the sample
-definition**, declared in
-[`task.yaml → universe.crsp_link`](src/proforma20q/configs/task.yaml), and its
-outcome is a clean two-regime split:
+Up to R13, `download` merged the CRSP-Compustat link table
+(`crsp.ccmxpf_lnkhist`, `LU/LC`, `P/C`) and trimmed every *linked* firm to its
+link windows, keeping unlinked firms in full. **R14 drops that step.** The
+universe is `comp.fundq` plus `comp.co_industry` and nothing else, and the raw
+panel is written as `compustat_fundq.parquet`.
 
-- **Firms with a CCM link are trimmed to their link windows** — firm-quarters
-  whose `datadate` falls outside every valid window are dropped.
-- **Firms with no CCM link at all are retained in full**, with NaN `permno`.
-  This is not a corner case: on the canonical 1970–2024 pull, 16,418 of 43,335
-  firms — **495,440 firm-quarters, 29.0% of the panel** — have no link, a share
-  that grows from 3.8% in the 1970s to **50.0% in the 2020s**. They are largely
-  Canadian-incorporated filers plus smaller US firms (median `atq` 57.4 vs
-  259.3 for linked). Carried into the shipped R13 splits: 12.5% of train,
-  30.3% of val, and **34.4% of test** firm-quarters are unlinked.
+Why: the trim removed firm-quarters for reasons that have nothing to do with
+Compustat data quality. These were the pre-IPO, private-period and
+post-delisting quarters of linked firms, and nothing downstream read the CRSP
+columns. On the canonical (Sep-2025) vintage it removed **292,812 of 2,001,259
+raw rows (14.6%)** and 144 gvkeys entirely, and it duplicated multiply-linked
+rows. Dropping it grows the processed panel from 1,173,598 to
+**1,341,851 firm-quarters** (×1.14). R14 is a superset of R13: every R13
+tuple reappears with the identical raw value, except 2 firm-quarters at
+fiscal-year-end changes that the trim had cut. The R13 numbers in the paper's submission round were
+therefore scored on a different universe, and they are not comparable to
+anything here.
 
-A CRSP-listed universe is therefore **not** what this filter produces. What
-CRSP entitlement buys you is the ability to reproduce the *trimming of linked
-firms* exactly; membership itself never requires a CRSP listing. Skipping the
-merge still yields a different, larger universe than the published one (the
-out-of-window quarters of linked firms come back), so it is not optional
-either.
-
-The column it attaches, `permno`, is **never read downstream**. The window
-trim is the point, and it is kept for comparability with the published sample.
-(The output file is named `compustat_with_permno.parquet` after the column that
-does not matter rather than the filter that does; the name is retained for
-compatibility with existing pipelines.)
+Two consequences for reproducers. **No CRSP entitlement is needed.** And a raw
+panel carrying CRSP link columns (`permno`, `permco`, `linkdt`, …) is the old
+trimmed panel, so `build` refuses it rather than quietly building a different
+universe that looks canonical.
 
 ### If you train on the tuple view: the id maps
 
@@ -280,22 +291,22 @@ entirely from the in-repo task config and FF48 table (no WRDS data), so they
 are exact for every vintage, and `report-drift` checks a build's maps against
 them (any difference is a FAIL: it is precisely the silent-permutation risk
 these files exist to prevent). The **firm map is deliberately not pinned**: its
-gvkey universe drifts with the Compustat vintage (canonical: 41,595 firms; a
-7-week-newer pull measured 41,601), so `report-drift` instead checks the
+gvkey universe drifts with the Compustat vintage (canonical: 43,388 firms; a
+Feb-2026 pull, which also starts in 1975 rather than 1970, measured 43,163), so `report-drift` instead checks the
 ordering rule (ids `0..n-1` by sorted gvkey) and that the firm count is within
 1% of canonical — and firm ids must always be translated through the gvkey
 strings, never assumed positionally comparable across builds.
 
-### A third of the sample has no industry
+### Almost a third of the sample has no industry
 
-FF48 comes from each firm's modal `sich`. On the canonical build **18,648 of
-41,595 firms (44.8%)** map to `unknown`, so **494,970 rows (32.3%)** carry
-all-zero `indff48_*` dummies. That is defensible — `unknown` is the dropped
-reference level, so those rows sit at the intercept — but the industry block is
-identically zero for a third of the data, which is worth knowing before you
-build a model around it. Relatedly, the financial-sector exclusion keeps rows
-with a *missing* `sich` (`missing != financial`), so ~7.8% of the final sample is
-financial by NAICS. Both behaviours match the upstream research pipeline and are
+FF48 comes from each firm's modal `sich`. On the canonical build **20,022 of
+43,388 firms (46.1%)** map to `unknown`, so **524,127 firm-quarters (29.1%)**
+carry all-zero `indff48_*` dummies. That is defensible: `unknown` is the dropped
+reference level, so those rows sit at the intercept. But the industry block is
+identically zero for almost a third of the data, which is worth knowing before
+you build a model around it. Relatedly, the financial-sector exclusion keeps
+rows with a *missing* `sich` (`missing != financial`), so ~7.0% of the
+post-filter panel is financial by NAICS (sector 52). Both behaviours match the upstream research pipeline and are
 documented in `task.yaml`.
 
 ### 2. Reproduce the reference baselines
@@ -306,7 +317,7 @@ the linear family takes the better part of a day (see
 [Reference baselines](#reference-baselines)).
 
 ```bash
-proforma20q baselines --which naive,fade      # ~15 min, ~8.5 GB peak
+proforma20q baselines --which naive,fade      # ~11 min, ~10.5 GB peak
 proforma20q evaluate --against baselines --out results/metrics
 ```
 
@@ -331,7 +342,7 @@ from proforma20q.baselines import run_baselines
 from proforma20q.evaluate import evaluate_forecasts
 from proforma20q.baselines.common import load_tabular
 
-truth = load_tabular("data/processed/tabular_test__pf_full__r13_node_optionD_indfe_val8.parquet")
+truth = load_tabular("data/processed/tabular_test__pf_full__r14_node_optionD_indfe_val8.parquet")
 result = evaluate_forecasts({"mine": "my_forecasts.parquet"}, truth)
 print(result.leaderboard("r2"))
 ```
@@ -344,12 +355,17 @@ They anchor the leaderboard and let you verify your pipeline.
 
 | baseline     | what it is | cost at canonical scale |
 |--------------|------------|-------------------------|
-| `naive`      | **seasonal random walk** — forecast for horizon *h* is the newest lagged level a whole number of years before the forecast quarter (`level_{(4−h mod 4) mod 4}`: h=1 ← `level_3`, h=2 ← `level_2`, h=3 ← `level_1`, h=4 ← `level_0`, repeating). Same-fiscal-quarter alignment; the paper's baseline anchor. Every model worth shipping beats it. | measured with the current specs (2026-08 vintage, 32 GB machine): naive+fade together **14.5 min / 8.4 GB peak**, writing two full-coverage ~550M-row forecasts (~2.7 GB each) |
+| `naive`      | **seasonal random walk** — forecast for horizon *h* is the newest lagged level a whole number of years before the forecast quarter (`level_{(4−h mod 4) mod 4}`: h=1 ← `level_3`, h=2 ← `level_2`, h=3 ← `level_1`, h=4 ← `level_0`, repeating). Same-fiscal-quarter alignment; the paper's baseline anchor. Every model worth shipping beats it. | measured on the canonical R14 build (64 GB workstation): naive+fade together **11.3 min / 10.4 GB peak**, writing two full-coverage 617M-row forecasts (~3.2 GB each) |
 | `fade`       | AR(1) / fade-to-mean — one `(ρ_{i,h}, b_{i,h})` per **(item, horizon)** pair (1,560 closed-form OLS fits on train+val), so each item fades toward its mean at its own speed. | ″ |
-| `elasticnet` | per-horizon `(alpha, l1_ratio)` cross-validated on `niq` over 2002–2009 and reused across all 78 targets; refits on train+val. | **hours.** Measured one refit at canonical train size (578,831 × 985): 5.3 s at h=1, 1.8 s at h=20 → ~1–2 h for the 1,560 refits, plus ~1 h for the 840-fit CV grid (42 combos × 20 horizons) |
-| `linear`     | plain OLS per (target, horizon). | **the most expensive of the four, not the cheapest.** Measured one fit at canonical train size: 32.5 s at h=1, 15.2 s at h=20 → **7–14 h** for 1,560 fits. OLS solves by SVD; coordinate descent with an L1 penalty is ~6× faster here |
+| `elasticnet` | per-horizon `(alpha, l1_ratio)` cross-validated on `niq` over 2002–2009 and reused across all 78 targets; refits on train+val. | **hours.** Measured one refit at R13 train size (578,831 × 985; R14's is ~15% larger): 5.3 s at h=1, 1.8 s at h=20 → ~1–2 h for the 1,560 refits, plus ~1 h for the 840-fit CV grid (42 combos × 20 horizons) |
+| `linear`     | plain OLS per (target, horizon). | **the most expensive of the four, not the cheapest.** Measured one fit at R13 train size: 32.5 s at h=1, 15.2 s at h=20 → **7–14 h** for 1,560 fits. OLS solves by SVD; coordinate descent with an L1 penalty is ~6× faster here |
 
-Both linear-family baselines peaked at ~10 GB RSS in that measurement. For a
+Both linear-family baselines peaked at ~10 GB RSS in that (R13, fewer-core)
+measurement. **ElasticNet's memory scales with your core count.** Its CV grid
+runs with `n_jobs=-1`, and each worker holds its own ~2.4 GB copy of the R14
+fold. On a 32-thread, 64 GB workstation it ran out of memory within two
+minutes. Cap the workers before running it, e.g. `LOKY_MAX_CPU_COUNT=6`, and
+budget roughly 10 GB plus 2.5 GB per worker. For a
 quick end-to-end pipeline check, run just the fast two:
 
 ```bash
@@ -361,14 +377,14 @@ proforma20q baselines --which naive,fade
 ## Leaderboard
 
 The headline benchmark number is the **Full-sample pooled R²** — the paper's
-327,244,429-cell column (see [Reproducing the paper's pooled tables](#reproducing-the-papers-pooled-tables)).
+379,859,933-cell column (see [Reproducing the paper's pooled tables](#reproducing-the-papers-pooled-tables)).
 On a canonical build the shipped baselines score:
 
 | model | R² (Full sample) |
 |-------|:----------------:|
-| naive (seasonal RW anchor) | −0.0412 |
-| fade / AR(1) | 0.1827 |
-| ElasticNet | 0.2585 |
+| naive (seasonal RW anchor) | −0.0396 |
+| fade / AR(1) | 0.2013 |
+| ElasticNet | 0.2825 |
 | *your model here* | |
 
 These are the same canonical values reproduced in the pooled table below;
@@ -403,7 +419,7 @@ bit-identical to the canonical snapshot.
 2. **Pin the query.** The exact WRDS SQL lives in `src/proforma20q/download.py`;
    the sample window and filters are in `src/proforma20q/configs/task.yaml`.
 3. **Pin the target space.** Build with `--reg-stats canonical` so your targets
-   are normalized against the published R13 statistics rather than re-estimated
+   are normalized against the published R14 statistics rather than re-estimated
    from your own vintage — see [Which reg-stats?](#which-reg-stats-the-flag-that-changes-your-ground-truth).
    The statistics are gated; the build fetches and md5-verifies them on first
    use, and **fails rather than silently re-estimating** — a re-estimated target
@@ -415,12 +431,12 @@ bit-identical to the canonical snapshot.
    makes drift *comparable* where a hash cannot be, but it is Compustat-derived,
    so it ships from the [gated dataset repo](#code-and-data-are-licensed-separately)
    as `checksums/canonical_column_stats.json` and `report-drift` fetches it.
-   Provenance: the md5 pins are the canonical build's own; the distribution
-   summary was computed from the canonical R13 research artifacts — the
-   *internal* builder's output off the same panel, row-count-identical to the
-   pins and measured to agree with this package's builder at worst |Δmean| 1e-06
-   (see the calibration below). The statistics are order-invariant, so the two
-   builders' differing row order cannot affect them; the exact recipe is
+   Provenance: the md5 pins and the distribution summary both come from the
+   canonical R14 build itself: the *internal* research builder's output,
+   `r14_node_optionD_indfe_val8`. This package's builder, run on the same
+   panel, reproduces it with zero row delta and worst |Δsd| 1e-06 (see the
+   calibration below). The statistics are order-invariant, so the two builders'
+   differing row order cannot affect them. The exact recipe is
    `scripts/merge_canonical_column_stats.py` and the file records its own
    provenance in `_column_stats_source`, which `report-drift` echoes.
 5. **Check drift, with a verdict.**
@@ -452,16 +468,23 @@ bit-identical to the canonical snapshot.
    | per column, \|Δ sd\| (z units) | ≤ 0.05 |
    | per column, \|Δ coverage\| (fraction finite) | ≤ 0.02 |
 
-   Calibration, measured: the same task built by this package versus the internal
-   builder off the same panel gives **0 of 2,497 columns out of tolerance**
-   (worst \|Δ mean\| 1e-06, row delta 0); a build off a *synthetic* panel gives
+   Calibration, measured on R14: the same task built by this package versus the
+   internal builder off the same panel gives **0 of 2,497 columns out of
+   tolerance** in every split (row delta 0, worst \|Δ mean\| 0, worst
+   \|Δ sd\| 1e-06). The package's re-estimated regularization statistics
+   match the canonical ones exactly (all 79 `k`, every `mu`/`sigma`). A build off a *synthetic* panel gives
    **290–317 of 321 columns out of tolerance** (worst \|Δ mean\| 1.39, rows −99%).
    The thresholds sit between those by five orders of magnitude. A genuine
-   7-week vintage difference moved split row counts by 0.01% / 0.07% / 0.24%,
-   comfortably inside the 1% row bound.
+   vintage difference stays well inside them. A Feb-2026 pull, five months
+   newer than the canonical Sep-2025 one, moved the test split by 0.03%
+   (127 rows gone, 1 new; worst |Δ mean| 3e-04) and the validation split not
+   at all. Its train split FAILs, and that is correct: the pull starts in
+   1975, so it lacks 1971–74 (−2.8% of train rows, 486 columns out of
+   tolerance). That is a sample-window difference, not a vintage one, and the
+   report catches it.
 
    > The **previous** metric — the fraction of per-column *hashes* that differ —
-   > read **100.0% for both** of those cases, because one changed cell in 1.17M
+   > read **100.0% for both** of those cases, because one changed cell in 1.34M
    > flips a whole column's hash. It is retained only for an old
    > `checksums.json`, is labelled as not a drift measure, and never decides
    > pass/fail.
@@ -479,7 +502,7 @@ naive / fade / ElasticNet numbers on the Full-sample mask.
 only if every model you pass predicts it finitely). The paper's headline table
 instead scores each column on a **fixed pooled sample** — the common sample of a
 specific set of models, so that adding a new entrant never moves a published
-number. Its primary column is the **Full sample: 327,244,429 cells**.
+number. Its primary column is the **Full sample: 379,859,933 cells**.
 
 `--sample-mask` reproduces that. Pass a mask of the pooled cells and every metric
 is computed on `mask ∩ your models' common sample`:
@@ -494,12 +517,12 @@ your vintage**:
 
 | form | matches by | survives vintage drift? |
 |---|---|---|
-| grid-aligned bit array (`.npy`, `np.packbits` of the canonical cell order — no firm identifiers) | **position** | **not alone** — it is a bitmap over an exact 352,962-row set; pair it with the canonical row index below |
+| grid-aligned bit array (`.npy`, `np.packbits` of the canonical cell order — no firm identifiers) | **position** | **not alone** — it is a bitmap over an exact 395,535-row set; pair it with the canonical row index below |
 | bit array **+ `--grid-rows`** (the published row index) | **value** | **yes** — the bitmap is realigned onto your grid by `(firm, origin)` |
 | keys table (`firm, target, origin, horizon`) | **value** | **yes** — but building it needs the canonical `tabular_test`, which is not published |
 
 **The prebuilt grid-aligned mask comes from the gated dataset repository**
-([`full_sample_mask_bits.npy`](#data--artifacts), 66 MB; md5 `a36008d8…`, pinned
+([`full_sample_mask_bits.npy`](#data--artifacts), 74 MB; md5 `5a36dd44…`, pinned
 in [`scripts/full_sample_mask.manifest.json`](scripts/full_sample_mask.manifest.json)).
 It is Compustat-derived, so it is not bundled in this Apache-2.0 tree — fetch it
 and the row index once, into the directory the commands here use:
@@ -513,7 +536,7 @@ That is everything the command above needs — *if* your `tabular_test` is
 row-identical to the canonical one. It will not be: Compustat is revised, so a
 fresh pull drifts. **Pass the canonical row index alongside it and the
 bitmap works anyway** — the index came down with the same command
-([`data/artifacts/full_sample_grid_rows.parquet`](#data--artifacts), 1.9 MB):
+([`data/artifacts/full_sample_grid_rows.parquet`](#data--artifacts), 2.0 MB):
 
 ```bash
 proforma20q evaluate my_forecasts.parquet --against baselines \
@@ -524,22 +547,24 @@ proforma20q evaluate my_forecasts.parquet --against baselines \
 `--grid-rows` names which `(firm, origin)` row each bit belongs to, so `evaluate`
 translates the mask onto *your* grid by value and scores the paper's cells minus
 the rows your vintage lacks — reporting exactly how many that is. **This is the
-route that keeps "score me on Forma's cells" a 67 MB proposition rather than a
+route that keeps "score me on Forma's cells" a 76 MB proposition rather than a
 3.7 GB one**: you never need the Forma forecast to define the sample.
 
 The index cannot be derived from the published forecast, which is why it is
 published alongside the mask:
-23,970 canonical rows (6.8%) carry no forecast at all — they contribute no mask
+16,847 canonical rows (4.3%) carry no forecast at all — they contribute no mask
 cells, yet still occupy grid positions the bitmap counts through.
 
-> **Measured, on the canonical mask against a real WRDS rebuild** (a later
-> vintage: 1,330 canonical rows gone, 474 new ones, net −856 = 0.24% drift):
-> **326,401,062 of the 327,244,429 canonical cells realign — 99.74%.** Scoring
-> the canonical Forma forecast through this route lands on 326,279,721 cells and
-> gives R² **0.289232** / MAE **0.408311**, against **0.289172** / **0.408494**
-> on the canonical build itself. Sixth-decimal moves — well inside the precision
-> the paper reports, and far smaller than the ~5% sample difference you would
-> incur by dropping the mask and scoring on your own model's coverage instead.
+> **Measured, on the canonical mask against a later vintage** (a Feb-2026
+> pull, five months newer: 127 canonical test rows gone, 1 new):
+> **379,850,097 of the 379,859,933 canonical cells realign, 99.997%.** Scoring
+> the canonical Forma forecast through this route lands on 379,822,149 cells and
+> gives R² **0.314882** / MAE **0.407663**, against **0.314885** / **0.407668**
+> on the canonical build itself. Those are sixth-decimal moves, well inside the
+> precision the paper reports. Dropping the mask and scoring on your own model's
+> coverage would instead change the sample itself. (On R13, a vintage
+> with 0.24% test-row drift realigned 99.74% of cells, with the same
+> sixth-decimal outcome.)
 
 The keys form remains available and needs only the bit array plus the canonical
 `tabular_test` — but that artifact is never published, so `--grid-rows` is the
@@ -547,21 +572,33 @@ supported route for outside users. `evaluate` names it in the error message if
 you hand it a bit array that does not fit your grid. Because the reference
 model's coverage is the binding constraint, the Full mask is exactly *its
 finite-prediction cells ∩ truth*; `scripts/build_full_sample_mask.py` also
-rebuilds and verifies it (`--expect 327244429`) offline from the Forma forecast,
+rebuilds and verifies it (`--expect 379859933`) offline from the Forma forecast,
 reproducing the same md5.
 
-Restricted to the Full mask, the shipped baselines reproduce the paper's Panel A
-Full column **to the digit** (all on the identical 327,244,429-cell sample):
+Restricted to the Full mask, the shipped baselines and the released Forma
+forecast reproduce the paper's Panel A Full column **to the digit**. Every row
+below is scored on the identical 379,859,933-cell sample. Where this repo
+produced the forecast or scored it, its scores agree with the research
+pipeline's to ~15 significant digits:
 
-| baseline | R² (this repo) | R² (paper) |
+| model | R² (this repo) | R² (paper) |
 |---|:--:|:--:|
-| naive | −0.0412 | −0.041 |
-| fade / AR(1) | 0.1827 | 0.183 |
-| ElasticNet | 0.2585 | 0.258 |
+| naive | −0.0396 | −0.040 |
+| fade / AR(1) | 0.2013 | 0.201 |
+| ElasticNet | 0.2825 | 0.282 |
+| Forma (released 5-seed Gaussian mixture) | 0.3149 | 0.315 |
+
+The ElasticNet row scores the research pipeline's R14 forecast with this
+repo's `evaluate`. That forecast comes from the same scikit-learn estimator
+and grid as `baselines --which elasticnet`. Its R² (0.28248669203808174) and
+MAE (0.4488147199216988) agree with the research pipeline's to the last
+digit. The forecast was not regenerated with this package's `baselines`
+command; see the memory note under
+[Reference baselines](#reference-baselines) before running it yourself.
 
 **Sub-sample analysis.** The same flag scores any narrower pool — e.g. a mask
 intersected with a model that only covers 25 targets (the paper's GBM column,
-109 M cells) or a fixed-budget origin subsample (the LLM column, 2.15 M cells).
+127.2 M cells) or a fixed-budget origin subsample (the LLM column, 2.16 M cells).
 Those masks are *not* part of standard scoring; they are examples of the
 sub-sample analyses the package enables for entrants with structural or budgetary
 coverage limits.
@@ -643,7 +680,7 @@ proforma20q evaluate examples/example_forecast.parquet --truth examples/example_
 
 **No firm-level WRDS-derived *values* are distributed** — you rebuild the
 tabular/tuple artifacts yourself from your own Compustat licence
-(`proforma20q build`). The released bundle (~21.6 GB total) is served from the
+(`proforma20q build`). The released bundle (~18.3 GB total) is served from the
 [gated dataset repository](https://huggingface.co/datasets/forma-lab-mccombs/proforma-20q-artifacts),
 which is the sole source for every file below. Fetch and verify them with:
 
@@ -661,14 +698,14 @@ Table 1 (Panel A = squared-error track, Panel B = absolute-error track):
 
 | artifact | size | md5 | for |
 |---|---|---|---|
-| `forma_fgrid__pf_full__test__predictions.parquet` | 3.7 GB | `1820fcc9…` | canonical R13 **Forma** 5-seed Gaussian mixture (squared-error track). Pool your model against it to reproduce the **Panel A** Full column, or rebuild the mask from it. |
-| `ffnn_linear_b50__pf_full__test__predictions.parquet` | 4.4 GB | `e419c833…` | **FFNN (linear)** 5-seed mixture — Panel A comparator row. |
-| `ffnn_large_b50__pf_full__test__predictions.parquet` | 4.5 GB | `915779a3…` | **FFNN (large)** 5-seed mixture — Panel A comparator row. |
-| `forma_lap05_fgrid__pf_full__test__predictions.parquet` | 7.4 GB | `1e8b0415…` | canonical R13 **Forma** Laplace mixture (absolute-error track) — the **Panel B** Full column. |
+| `forma_fgrid__pf_full__test__predictions.parquet` | 3.7 GB | `2994e73f…` | canonical R14 **Forma** 5-seed Gaussian mixture (squared-error track). Pool your model against it to reproduce the **Panel A** Full column, or rebuild the mask from it. |
+| `ffnn_linear_b50__pf_full__test__predictions.parquet` | 4.8 GB | `a6b331f4…` | **FFNN (linear)** 5-seed mixture — Panel A comparator row. |
+| `ffnn_large_b50__pf_full__test__predictions.parquet` | 4.8 GB | `a7beb784…` | **FFNN (large)** 5-seed mixture — Panel A comparator row. |
+| `forma_lap05_fgrid__pf_full__test__predictions.parquet` | 3.7 GB | `81c137a3…` | canonical R14 **Forma** Laplace mixture (absolute-error track) — the **Panel B** Full column. |
 | `forma_lap05_fgrid__pf_full__test__predictions.nll.json` | 33 B | `a3d8659a…` | the Laplace file's **family sidecar**. Keep it next to the parquet (the evaluator reads `{stem}.nll.json`); without it the file is **silently scored as Gaussian**. |
-| `full_sample_mask_bits.npy` | 66 MB | `a36008d8…` | the 327,244,429-cell Full-sample mask (grid-aligned packbits, no firm ids); pass to `evaluate --sample-mask`. |
-| `full_sample_grid_rows.parquet` | 1.9 MB | `adbc2ae6…` | the canonical **row index** (`grid_row, firm, origin`) the mask is a bitmap over — 352,962 rows. Pass as `evaluate --grid-rows` to apply the mask to a vintage-drifted rebuild; see [the mask section](#reproduce-the-papers-pooled-columns). It carries gvkeys, hence the gate. |
-| `coverage_by_horizon.csv` | 3.4 KB | `a0949f70…` | the **per-horizon calibration series** behind the paper's coverage claim — horizons 1–20 plus a pooled row, with `mean_pit`, `z2_mixture`, `crps_mixture` and central-interval coverage at nominal 50/80/90/95% for the canonical Forma 5-seed Gaussian mixture. |
+| `full_sample_mask_bits.npy` | 74 MB | `5a36dd44…` | the 379,859,933-cell Full-sample mask (grid-aligned packbits, no firm ids); pass to `evaluate --sample-mask`. |
+| `full_sample_grid_rows.parquet` | 2.0 MB | `3a6cfbc9…` | the canonical **row index** (`grid_row, firm, origin`) the mask is a bitmap over — 395,535 rows. Pass as `evaluate --grid-rows` to apply the mask to a vintage-drifted rebuild; see [the mask section](#reproduce-the-papers-pooled-columns). It carries gvkeys, hence the gate. |
+| `coverage_by_horizon.csv` | 3.3 KB | `49850752…` | the **per-horizon calibration series** behind the paper's coverage claim — horizons 1–20 plus a pooled row, with `mean_pit`, `z2_mixture`, `crps_mixture` and central-interval coverage at nominal 50/80/90/95% for the canonical Forma 5-seed Gaussian mixture. |
 
 The mask and its row index **used to ship in this repository** under
 `artifacts/`. They are Compustat-derived, so they now come from the gated
@@ -696,7 +733,7 @@ mixture NLL/CRPS) needs the five per-seed forecasts and is out of scope here
 ### Calibration series
 
 `coverage_by_horizon.csv` is the per-horizon series the paper points at when it
-reports pooled central-interval coverage of **72.6 / 89.6 / 93.7 / 95.8%** at
+reports pooled central-interval coverage of **71.1 / 88.7 / 93.2 / 95.4%** at
 nominal 50/80/90/95% — the claim that Forma's intervals never under-cover at
 any horizon. The file carries all 20 horizons plus the pooled row, so that
 statement can be checked horizon by horizon rather than taken on the pooled
@@ -715,7 +752,7 @@ Gaussian mixture.
 | [`docs/prompts/`](docs/prompts/) | The byte-exact system prompts for both elicitation arms, with published SHA-256 anchors ([`docs/README.md`](docs/README.md)). Part C's typeset copies are ASCII transliterations; these files are the originals. |
 
 > **This repository holds the canonical `release_documentation.pdf`**
-> (`sha256 347c32111942ef2d2819347152008460d1ddf9fc56bd2234e1cfe4ddf6a56e0c`).
+> (`sha256 23e8e565f19ab6d01c5698233f09e072984e9d292c9d63cce50381c6d19b3b7b`).
 > A byte-identical copy also ships in the companion model repository, so that
 > anyone holding only that repository still has Parts B and C, which describe
 > its code. If the two digests ever differ, this copy wins — regenerate both
@@ -768,10 +805,10 @@ your query happened to return last.
 Cost scales with **output** rows at roughly **0.13–0.15 GB per million**,
 dominated by the assembled long frame and its `object`-dtype sort rather than by
 any intermediate. Density is what decides where in that range you land: the
-canonical ~1.7 M firm-quarter panel is **~10 GB at the sparsity Compustat
-actually has, and ~18 GB if every target were populated**. Restrict with
+canonical ~2.0 M firm-quarter panel is **~12 GB at the sparsity Compustat
+actually has, and ~21 GB if every target were populated**. Restrict with
 `--targets` if that is tight. (Not to be confused with a *full-coverage
-forecast*, which this README defines elsewhere as 550,620,720 rows — a different
+forecast*, which this README defines elsewhere as 617,034,600 rows — a different
 quantity.)
 
 ---
@@ -796,7 +833,7 @@ paper's evaluation to the digit — tracked, not forked.
 
 Code is licensed **Apache-2.0** (see [LICENSE](LICENSE) / [NOTICE](NOTICE)). **No
 firm-level data is distributed** (see [Data & artifacts](#data--artifacts)); you
-are responsible for your WRDS/Compustat/CRSP license.
+are responsible for your WRDS/Compustat license.
 The FF48 industry classification derives from the Kenneth R. French Data Library.
 
 If you use ProForma-20Q, please cite it — see [CITATION.cff](CITATION.cff).

@@ -15,7 +15,7 @@ from fixtures import synthetic_raw
 def built(tmp_path_factory):
     tmp = tmp_path_factory.mktemp("build")
     raw = synthetic_raw()
-    raw_path = tmp / "compustat_with_permno.parquet"
+    raw_path = tmp / "compustat_fundq.parquet"
     raw.to_parquet(raw_path, engine="fastparquet", index=False)
     out = build(raw_path, tmp / "processed", dataset_tag="test", verbose=False)
     return out
@@ -111,7 +111,7 @@ def test_short_history_firm_does_not_crash_build(tmp_path):
     # it survives the min_lookback Condition 0 and flows through construction.
     keep = raw[raw["gvkey"] == short].sort_values("datadate").iloc[56:59]
     raw = pd.concat([raw[raw["gvkey"] != short], keep], ignore_index=True)
-    raw_path = tmp_path / "compustat_with_permno.parquet"
+    raw_path = tmp_path / "compustat_fundq.parquet"
     raw.to_parquet(raw_path, engine="fastparquet", index=False)
 
     out = build(raw_path, tmp_path / "proc", dataset_tag="short", which=("tabular",), verbose=False)
@@ -355,7 +355,7 @@ def test_frozen_reg_stats_are_consumed(tmp_path):
     """Passing reg_stats pins normalization: perturbing the frozen stats must move
     the regularized output, proving they are used instead of re-estimated."""
     raw = synthetic_raw()
-    raw_path = tmp_path / "compustat_with_permno.parquet"
+    raw_path = tmp_path / "compustat_fundq.parquet"
     raw.to_parquet(raw_path, engine="fastparquet", index=False)
 
     base = build(raw_path, tmp_path / "p_est", dataset_tag="est", which=("tabular",), verbose=False)
@@ -425,3 +425,62 @@ def test_id_maps_preserve_zero_padded_gvkeys(tmp_path):
 
     maps = read_id_maps(out_dir, "pf_full__z")
     assert set(maps["firm_id_map"]["firm_id"]) == set(firm_map)
+
+
+# --------------------------------------------------------------------------- #
+# R14: asinh-k kurtosis target (Forma #285) and the untrimmed raw panel (#286)
+# --------------------------------------------------------------------------- #
+def test_calculate_k_targets_total_kurtosis():
+    """pandas' kurtosis() is EXCESS kurtosis. The target is TOTAL kurtosis, so
+    6.0 must reproduce the pre-R14 selection (excess compared against 3.0) and
+    3.0 must pick a k whose transform is the closer to Gaussian tails."""
+    import numpy as np
+    import pandas as pd
+
+    from proforma20q.build import calculate_k
+    from proforma20q.transforms import transform
+
+    rng = np.random.default_rng(0)
+    vals = pd.Series(rng.standard_t(2.5, 20_000) * 50.0)
+
+    def legacy(v):  # the R13 implementation, verbatim
+        best_k, best_diff = 1.0, float("inf")
+        for k in np.logspace(-2, 3, num=250):
+            kurt = pd.Series(transform(v, k)).kurtosis()
+            if pd.isna(kurt):
+                continue
+            if abs(kurt - 3.0) < best_diff:
+                best_diff, best_k = abs(kurt - 3.0), float(k)
+        return best_k
+
+    assert calculate_k(vals, 6.0) == legacy(vals)
+    k3 = calculate_k(vals)
+    assert k3 != calculate_k(vals, 6.0)
+    excess3 = pd.Series(transform(vals, k3)).kurtosis()
+    excess6 = pd.Series(transform(vals, calculate_k(vals, 6.0))).kurtosis()
+    assert abs(excess3) < abs(excess6)
+
+
+def test_k_target_is_read_from_the_task_definition_and_validated():
+    import pytest
+
+    from proforma20q.build import k_target_total_kurtosis
+    from proforma20q.config import load_task_config
+
+    assert k_target_total_kurtosis(load_task_config()["feature_engineering"]) == 3.0
+    for bad in (0.0, 1.0, -3.0, "three", float("nan")):
+        with pytest.raises(ValueError):
+            k_target_total_kurtosis({"k_target_total_kurtosis": bad})
+
+
+def test_build_refuses_the_pre_r14_crsp_trimmed_panel(tmp_path):
+    """A panel carrying `permno` is the R13 link-window-trimmed panel: a
+    different universe that would still look canonical, so it is refused."""
+    import pytest
+
+    raw = synthetic_raw()
+    raw["permno"] = 10001.0
+    raw_path = tmp_path / "compustat_with_permno.parquet"
+    raw.to_parquet(raw_path, index=False, engine="fastparquet")
+    with pytest.raises(ValueError, match="CRSP link columns"):
+        build(raw_path, tmp_path / "out", which=("tabular",), verbose=False)
