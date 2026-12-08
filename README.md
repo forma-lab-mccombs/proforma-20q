@@ -58,8 +58,7 @@ data, train, submit.
 Install from source — the supported path today (any modern Python 3.10+):
 
 ```bash
-# from the ROOT of a download or clone of this repository -- note the review
-# mirror's zip extracts its contents directly, without a wrapper directory:
+# from the ROOT of a clone of this repository:
 pip install -e '.[wrds,dev]'        # scoring + baselines + WRDS client + tests
 ```
 
@@ -67,9 +66,8 @@ pip install -e '.[wrds,dev]'        # scoring + baselines + WRDS client + tests
 brackets.) Use `pip install -e '.[wrds]'` if you only need the data build, or
 `pip install -e .` for the scoring/baseline path alone (no WRDS client).
 
-> **PyPI — available once published.** On release the package will also install
-> straight from PyPI. This is **not yet available** (publication happens when the
-> repository goes public at submission):
+> **PyPI — not yet published.** Once it is, the package will also install
+> straight from PyPI:
 >
 > ```bash
 > pip install proforma-20q          # scoring + baselines
