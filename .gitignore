@@ -15,6 +15,10 @@ results/
 # ...except the tiny SYNTHETIC example artifacts, which are safe to commit.
 !examples/*.parquet
 
+# ...and the leaderboard scores: aggregate metrics only (one R-squared or MAE per model and
+# track, already printed in the README), no firm-level or WRDS-derived values.
+!docs/leaderboard/leaderboard.csv
+
 # ...and the pinned canonical id maps (account/industry embedding orderings):
 # derived entirely from the in-repo task config and FF48 table -- item names and
 # integer ids, no WRDS data of any kind. Deliberately NOT a bare `reference/*.csv`:
