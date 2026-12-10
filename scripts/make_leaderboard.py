@@ -76,6 +76,12 @@ def fmt(x, metric):
     return ('−' + s) if x < 0 else s
 
 
+def pct(x, digits=1):
+    """R² as a percentage for the charts: 0.3210 -> '32.1'."""
+    s = f'{abs(x) * 100:.{digits}f}'
+    return ('−' + s) if round(x * 100, digits) < 0 else s
+
+
 def chart(rows, track):
     """Horizontal bar chart of R² for one track, best first, light and dark aware."""
     data = ranked(rows, track, 'r2')
@@ -103,12 +109,12 @@ def chart(rows, track):
            f'aria-label="{title}: R-squared by model, best first">',
            '<style>' + ''.join(css) + '@media (prefers-color-scheme: dark){' + ''.join(dark) + '}</style>',
            f'<rect class="bg" x="0.5" y="0.5" width="{W - 1}" height="{H - 1}" rx="8"/>',
-           f'<text class="t" x="16" y="26">{title}: change-space R² (higher is better)</text>',
+           f'<text class="t" x="16" y="26">{title}: change-space R², % (higher is better)</text>',
            f'<text class="s" x="16" y="45">{cells:,} scored cells, common to every model on the chart</text>']
     ticks = [t / 10 for t in range(int(lo * 10) - (1 if lo < 0 else 0), int(hi * 10) + 1) if lo <= t / 10 <= hi]
     for t in ticks:
         out.append(f'<line class="g" x1="{x(t):.1f}" x2="{x(t):.1f}" y1="{top + rowh * len(data)}" y2="{top + rowh * len(data) + 5}"/>')
-        out.append(f'<text class="s" x="{x(t):.1f}" y="{top + rowh * len(data) + 16}" text-anchor="middle">{t:.1f}</text>')
+        out.append(f'<text class="s" x="{x(t):.1f}" y="{top + rowh * len(data) + 16}" text-anchor="middle">{pct(t, 0)}</text>')
     for i, r in enumerate(data):
         y = top + i * rowh
         fam = list(FAMILIES).index(r['family'])
@@ -116,7 +122,7 @@ def chart(rows, track):
         out.append(f'<text class="n" x="{left - 12}" y="{y + 21}" text-anchor="end">{r["name"]}</text>')
         out.append(f'<rect class="f{fam}" x="{x0:.1f}" y="{y + 5}" width="{max(x1 - x0, 1):.1f}" height="{rowh - 11}" rx="3"/>')
         vx = (x1 + 8) if r['score'] >= 0 else (zero + 8)  # a negative bar's label sits right of the axis
-        out.append(f'<text class="b" x="{vx:.1f}" y="{y + 21}">{fmt(r["score"], "r2")}</text>')
+        out.append(f'<text class="b" x="{vx:.1f}" y="{y + 21}">{pct(r["score"])}</text>')
     out.append(f'<line class="ax" x1="{zero:.1f}" x2="{zero:.1f}" y1="{top - 8}" y2="{top + rowh * len(data)}"/>')
     out.append(f'<line class="ax" x1="{left}" x2="{W - right}" y1="{top + rowh * len(data)}" y2="{top + rowh * len(data)}"/>')
     lx, ly = 16, H - 14
