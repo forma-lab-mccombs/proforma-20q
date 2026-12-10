@@ -373,20 +373,25 @@ class AnthropicProvider(Provider):
 
     # -- sync -----------------------------------------------------------------
     def _sdk(self):
-        """The SDK client, used only with an explicit API key. Everything is
-        passed explicitly -- key, base URL -- and the bearer header is omitted,
-        so the SDK never adds an ambient credential (ANTHROPIC_AUTH_TOKEN, a
-        CLI profile) or an ambient ANTHROPIC_BASE_URL."""
+        """The SDK client, used only with an explicit API key. Key and base
+        URL are passed explicitly, so an ambient ANTHROPIC_BASE_URL or CLI
+        profile is never used. SDK 0.x also reads ANTHROPIC_AUTH_TOKEN from
+        the environment and would send it as a second credential, so it is
+        cleared after construction. (Do NOT omit the Authorization header:
+        SDK 2.x sends the API key itself as `Authorization: Bearer`.)"""
         if self.sdk_client is None:
             try:
                 import anthropic
             except ImportError as e:
                 raise ProviderError("sync Anthropic calls need the SDK: "
                                     "pip install 'proforma-20q[llm]'") from e
-            headers = {"Authorization": anthropic.Omit(), **self.extra_headers}
-            self.sdk_client = anthropic.Anthropic(
-                api_key=self.key(), base_url=self.base, default_headers=headers,
+            client = anthropic.Anthropic(
+                api_key=self.key(), base_url=self.base,
+                default_headers=dict(self.extra_headers) or None,
                 timeout=SYNC_TIMEOUT_S, max_retries=3)
+            if getattr(client, "auth_token", None) is not None:
+                client.auth_token = None  # ambient ANTHROPIC_AUTH_TOKEN (SDK 0.x)
+            self.sdk_client = client
         return self.sdk_client
 
     def complete(self, system: str, user: str, custom_id: str | None = None) -> Completion:

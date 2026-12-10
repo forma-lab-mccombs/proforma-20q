@@ -152,7 +152,7 @@ def test_anthropic_batch_create_poll_results():
 
     def handler(req: httpx.Request) -> httpx.Response:
         assert req.headers["x-api-key"] == "sk-test"
-        assert req.headers["anthropic-version"] == PV.ANTHROPIC_VERSION
+        assert req.headers["anthropic-version"] == PV.anthropic_api_version()
         if req.method == "POST" and req.url.path == "/v1/messages/batches":
             body = json.loads(req.content)
             seen["create"] = body
@@ -437,20 +437,23 @@ def test_gateway_sync_retries_then_fails_cleanly():
     assert calls["n"] == 2
 
 
-def test_sdk_client_gets_explicit_key_and_base_and_omits_bearer(monkeypatch):
+def test_sdk_request_carries_exactly_the_explicit_key(monkeypatch):
+    """Builds a real request with the installed SDK (no network), so it checks
+    whichever SDK line is installed: 0.x sends the key as x-api-key, 2.x as
+    `Authorization: Bearer`. Either way exactly our key goes out, never an
+    ambient ANTHROPIC_AUTH_TOKEN, and never to an ambient ANTHROPIC_BASE_URL."""
     anthropic = pytest.importorskip("anthropic")
+    from anthropic._models import FinalRequestOptions
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "ambient-secret")
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://ambient.example")
-    captured = {}
-
-    class Spy:
-        def __init__(self, **kw):
-            captured.update(kw)
-    monkeypatch.setattr(anthropic, "Anthropic", Spy)
-    PV.AnthropicProvider(model="claude-opus-5-5", api_key="sk-explicit")._sdk()
-    assert captured["api_key"] == "sk-explicit"
-    assert captured["base_url"] == PV.ANTHROPIC_BASE
-    assert isinstance(captured["default_headers"]["Authorization"], anthropic.Omit)
+    client = PV.AnthropicProvider(model="claude-opus-5-5", api_key="sk-explicit")._sdk()
+    req = client._build_request(FinalRequestOptions(method="post", url="/v1/messages",
+                                                    json_data={}))
+    h = {k.lower(): v for k, v in req.headers.items()}
+    assert str(req.url).startswith(PV.ANTHROPIC_BASE)
+    creds = [v for k, v in h.items() if k in ("x-api-key", "authorization")]
+    assert creds and all("sk-explicit" in v for v in creds), h
+    assert "ambient-secret" not in json.dumps(h)
 
 
 def test_sdk_sync_on_the_wire_sends_only_the_key(monkeypatch):
