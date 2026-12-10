@@ -49,7 +49,18 @@ authors:
     affiliation: "The University of Texas at Austin"
 preferred-citation:
   type: conference-paper
-  title: "ProForma-20Q (ICAIF '26)"
+  title: "Long-Horizon Forecasting of Complete Financial Statements with Forma"
+  collection-title: "Proceedings of the 7th ACM International Conference on AI in Finance (ICAIF '26)"
+  conference:
+    name: "7th ACM International Conference on AI in Finance (ICAIF '26)"
+    city: "Milan"
+    country: "IT"
+    date-start: "2026-11-14"
+    date-end: "2026-11-17"
+  publisher:
+    name: "ACM"
+  # Add `doi:` here once ACM assigns it (still a placeholder in the
+  # camera-ready source).
   year: 2026
   authors:
     - family-names: "Johnson"
