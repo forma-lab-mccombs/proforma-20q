@@ -1,4 +1,4 @@
-"""The README leaderboard tables are generated from docs/leaderboard/leaderboard.csv."""
+"""The README leaderboard tables and their bar images are generated from docs/leaderboard/leaderboard.csv."""
 import importlib.util
 from pathlib import Path
 
@@ -15,6 +15,9 @@ def _load():
 def test_generated_files_are_current():
     m = _load()
     rows = m.load()
+    for path, svg in m.render(rows).items():
+        assert path.read_text(encoding='utf-8') == svg, f'{path.name} is stale: run scripts/make_leaderboard.py'
+    assert sorted(m.BARS.glob('*.svg')) == sorted(m.render(rows)), 'orphan bar images: run scripts/make_leaderboard.py'
     readme = m.README.read_text(encoding='utf-8')
     assert m.splice(readme, m.readme_block(rows)) == readme, 'README leaderboard is stale: run scripts/make_leaderboard.py'
 
@@ -33,6 +36,10 @@ def test_each_track_ranks_forma_gaussian_first_on_r2_and_has_unique_models():
 
 def test_bars_scale_to_the_track_leader():
     m = _load()
-    assert m.bar(0.3149, 0.3149) == '█' * m.BAR_WIDTH
-    assert m.bar(-0.0396, 0.3149) == ''
-    assert m.pct(-0.0396) == '−4.0'
+    rows = m.load()
+    bars = m.render(rows)
+    leader = m.ranked(rows, 'full', 'r2')[0]
+    assert f'width="{m.BAR_W:.1f}"' in bars[m.bar_path('full', leader)]
+    naive = next(r for r in m.ranked(rows, 'full', 'r2') if r['model_id'] == 'naive')
+    assert m.bar_path('full', naive) not in bars  # a negative R² gets no bar
+    assert m.r2_cell('full', naive) == '−4.0%'

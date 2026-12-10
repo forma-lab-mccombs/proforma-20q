@@ -4,9 +4,20 @@ Read [README.md](README.md) first for what the benchmark *is*. This file is the
 set of rules for running it **unattended**. Each one corresponds to a real
 failure that is cheap for a human to notice and expensive for an agent.
 
-Facts about the benchmark live once, in README.md, the pages under `docs/`, and
-`task.yaml`, and are linked
-from here rather than restated.
+Facts about the benchmark live once, in README.md, the pages under
+[`docs/`](docs/) and `task.yaml`; this file links to them rather than restating
+them.
+
+**The rules at a glance**
+
+1. On any WRDS authentication failure, stop and ask a human. Never retry.
+2. Never edit the task definition, pins or thresholds to make something pass.
+3. Check memory and time budgets before launching a step.
+4. A silent `build` is not a hung one.
+5. Read exit codes directly, not through a pipe.
+6. Never commit data.
+7. Keep scratch work outside the repository.
+8. Leaderboard entries need a public open-source repository.
 
 ---
 
@@ -56,8 +67,8 @@ different benchmark and invalidates every published number:
 - `src/proforma20q/configs/ff48_sic_ranges.json`
 - `src/proforma20q/reference/{account,industry}_id_map__*.csv`
 
-The same rule covers the gated artifacts, which are no longer in this tree but
-still define the benchmark — the regularization statistics
+The same rule covers the gated artifacts, which are not in this tree but still
+define the benchmark — the regularization statistics
 (`reference/regularization_stats.parquet`), the canonical per-column statistics
 (`checksums/canonical_column_stats.json`), and the Full-sample mask and its row
 index. Never work around a gate by re-estimating: `--reg-stats estimate` builds
@@ -66,24 +77,27 @@ result. Never edit the md5 pins in `checksums.py` or
 `scripts/download_artifacts.py` to make a mismatched download verify.
 
 If checksum verification fails, or `report-drift` FAILs or reports **NOT
-VERIFIED**, **that is a result to report, not a test to fix.** Do not adjust expected values, relax a threshold, or
-regenerate a pinned artifact to get a green run. A benchmark built on an edited
+VERIFIED**, **that is a result to report, not a test to fix.** Do not adjust
+expected values, relax a threshold, or regenerate a pinned artifact to get a
+green run. A benchmark built on an edited
 definition is worse than a failing one, because it looks correct.
 
 Two specific traps:
 
 - **`report-drift` thresholds** live in `checksums.py::DRIFT_THRESHOLDS` and are
-  documented in [docs/reproducing.md](docs/reproducing.md). Widening them to turn a FAIL into a PASS is the same
-  offence as editing `checksums.json`.
+  documented in [docs/reproducing.md](docs/reproducing.md#reproducing-the-canonical-build).
+  Widening them to turn a FAIL into a PASS is the same offence as editing
+  `checksums.json`.
 - **File md5 equality with `checksums.json` is not achievable** from this
-  repository, for reasons in `requirements-lock.txt`. A mismatch there is
-  expected; do not go looking for a way to "fix" it.
+  repository (reasons in the same section of docs/reproducing.md, and in
+  `requirements-lock.txt`). A mismatch there is expected; do not go looking for
+  a way to "fix" it.
 
 ## 3. Resource preconditions — check before launching, not after
 
-Measured on the canonical R14 (1970–2024, untrimmed) panel on a 64 GB
-workstation, except the download (measured on R13) and the linear family
-(R13 timings, on a train split ~15% smaller than R14's):
+Measured on the canonical 1970–2024 panel on a 64 GB workstation. The download
+and linear-family timings come from an earlier run on a train split ~15%
+smaller, so treat them as lower bounds:
 
 | step | wall | peak RSS |
 |---|---|---|
@@ -146,6 +160,19 @@ violation, not a style issue.
 
 Write intermediate panels, logs, and experiments outside the clone. Do not add
 helper scripts to `scripts/` as a side effect of a task; propose them.
+
+## 8. Leaderboard entries need a public open-source repository
+
+The leaderboard lists only models whose model and training code are public under
+an open-source licence (the rules are in
+[SUBMISSION.md](SUBMISSION.md#adding-a-model-to-the-leaderboard)).
+
+- Do not add a row to `docs/leaderboard/leaderboard.csv` for a model without such
+  a repository, however good its score.
+- Do not hand-edit the leaderboard block in README.md or the bar images. Edit
+  the CSV and run `python scripts/make_leaderboard.py`; CI fails if they drift.
+- A leaderboard score is a Full-sample score (`evaluate --sample-mask`). Report
+  its `n_complete` with it.
 
 ---
 

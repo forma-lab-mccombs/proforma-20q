@@ -6,6 +6,9 @@ financial statements at horizons 1–20 quarters.**
 ProForma-20Q defines a *task*, not a model. With your own WRDS credentials, one
 command rebuilds the data and evaluation used in the companion ICAIF '26 paper.
 You then train *your* model, write a forecast file, and score it with the CLI.
+To get on the leaderboard, open a pull request with your score and a link to a
+public, open-source repository holding the model and its training code — see
+[Adding a model](SUBMISSION.md#adding-a-model-to-the-leaderboard).
 
 **The task in brief**
 
@@ -36,15 +39,15 @@ track is scored on the same cells. The two tracks match two columns of the paper
 The trained models and baselines, plus zero-shot Chronos-2, on the paper's Full sample (379,859,933 cells).
 
 | # | Model | Type | R² ↑ |
-|:-:|---|---|---|
-| 🥇 | **[Forma (Gaussian)](https://github.com/forma-lab-mccombs/forma-release)**<br><sub>5-seed Gaussian mixture</sub> | Forma | `31.5% ████████████████` |
-| 🥈 | **Random Forest**<br><sub>one forest per item and horizon</sub> | Machine learning | `29.4% ███████████████` |
-| 🥉 | **Elastic Net**<br><sub>one model per item and horizon</sub> | Machine learning | `28.2% ██████████████▍` |
-| 4 | **Linear network (FFNN)**<br><sub>no hidden layer, 5-seed mixture</sub> | Machine learning | `28.1% ██████████████▎` |
-| 5 | **Large network (FFNN)**<br><sub>three hidden layers, 5-seed mixture</sub> | Machine learning | `23.9% ████████████▏` |
-| 6 | **Fade / AR(1)**<br><sub>each item fades toward its mean</sub> | Statistical | `20.1% ██████████▎` |
-| 7 | **[Chronos-2 (mean)](https://huggingface.co/amazon/chronos-2)**<br><sub>zero-shot, conditional mean</sub> | Foundation model | `14.1% ███████▏` |
-| 8 | **Seasonal random walk**<br><sub>repeats the same fiscal quarter of an earlier year</sub> | Statistical | `−4.0%` |
+|:-:|---|---|--:|
+| 🥇 | **[Forma (Gaussian)](https://github.com/forma-lab-mccombs/forma-release)**<br><sub>5-seed Gaussian mixture</sub> | Forma | <img src="docs/leaderboard/bars/full_forma_fgrid.svg" width="160" height="12" alt=""> 31.5% |
+| 🥈 | **Random Forest**<br><sub>one forest per item and horizon</sub> | Machine learning | <img src="docs/leaderboard/bars/full_sklearn_random_forest.svg" width="160" height="12" alt=""> 29.4% |
+| 🥉 | **Elastic Net**<br><sub>one model per item and horizon</sub> | Machine learning | <img src="docs/leaderboard/bars/full_sklearn_elasticnet.svg" width="160" height="12" alt=""> 28.2% |
+| 4 | **Linear network (FFNN)**<br><sub>no hidden layer, 5-seed mixture</sub> | Machine learning | <img src="docs/leaderboard/bars/full_ffnn_linear_b50.svg" width="160" height="12" alt=""> 28.1% |
+| 5 | **Large network (FFNN)**<br><sub>three hidden layers, 5-seed mixture</sub> | Machine learning | <img src="docs/leaderboard/bars/full_ffnn_large_b50.svg" width="160" height="12" alt=""> 23.9% |
+| 6 | **Fade / AR(1)**<br><sub>each item fades toward its mean</sub> | Statistical | <img src="docs/leaderboard/bars/full_fade.svg" width="160" height="12" alt=""> 20.1% |
+| 7 | **[Chronos-2 (mean)](https://huggingface.co/amazon/chronos-2)**<br><sub>zero-shot, conditional mean</sub> | Foundation model | <img src="docs/leaderboard/bars/full_chronos_raw.svg" width="160" height="12" alt=""> 14.1% |
+| 8 | **Seasonal random walk**<br><sub>repeats the same fiscal quarter of an earlier year</sub> | Statistical | −4.0% |
 
 <details><summary>Absolute error (MAE ↓, median or as-emitted forecasts), Full sample</summary>
 
@@ -62,11 +65,11 @@ Three frontier LLMs, queried on a fixed-budget sample of 2,103 forecast origins 
 re-scored on the same cells.
 
 | # | Model | Type | R² ↑ |
-|:-:|---|---|---|
-| 🥇 | **[Forma (Gaussian)](https://github.com/forma-lab-mccombs/forma-release)**<br><sub>5-seed Gaussian mixture</sub> | Forma | `32.1% ████████████████` |
-| 🥈 | **Claude Opus 4.8**<br><sub>prompted, unstructured arm</sub> | Frontier LLM | `19.5% █████████▊` |
-| 🥉 | **GPT-5.5**<br><sub>prompted, unstructured arm</sub> | Frontier LLM | `18.4% █████████▏` |
-| 4 | **Claude Sonnet 5**<br><sub>prompted, unstructured arm</sub> | Frontier LLM | `16.5% ████████▎` |
+|:-:|---|---|--:|
+| 🥇 | **[Forma (Gaussian)](https://github.com/forma-lab-mccombs/forma-release)**<br><sub>5-seed Gaussian mixture</sub> | Forma | <img src="docs/leaderboard/bars/llm_forma_fgrid.svg" width="160" height="12" alt=""> 32.1% |
+| 🥈 | **Claude Opus 4.8**<br><sub>prompted, unstructured arm</sub> | Frontier LLM | <img src="docs/leaderboard/bars/llm_claude_opus_4_8.svg" width="160" height="12" alt=""> 19.5% |
+| 🥉 | **GPT-5.5**<br><sub>prompted, unstructured arm</sub> | Frontier LLM | <img src="docs/leaderboard/bars/llm_gpt_5_5.svg" width="160" height="12" alt=""> 18.4% |
+| 4 | **Claude Sonnet 5**<br><sub>prompted, unstructured arm</sub> | Frontier LLM | <img src="docs/leaderboard/bars/llm_claude_sonnet_5.svg" width="160" height="12" alt=""> 16.5% |
 
 <details><summary>Absolute error (MAE ↓, median or as-emitted forecasts), LLM sample</summary>
 
@@ -91,10 +94,7 @@ re-scored on the same cells.
 
 </details>
 
-**Add your model.** Score it on the Full sample with `proforma20q evaluate --sample-mask …` (see
-[Quickstart](#4-run-the-baselines-and-score-your-model)), then open a PR that adds its rows to
-[`docs/leaderboard/leaderboard.csv`](docs/leaderboard/leaderboard.csv), re-runs
-`python scripts/make_leaderboard.py`, and includes your forecast file's checksum and how to reproduce it.
+**Add your model:** see [SUBMISSION.md](SUBMISSION.md#adding-a-model-to-the-leaderboard).
 <!-- leaderboard:end -->
 
 ---
