@@ -376,17 +376,17 @@ def test_download_artifacts_only_cannot_drop_the_sidecar():
 
 
 def test_readme_artifact_digests_match_script_pins():
-    """The README artifact tables duplicate 8-hex digest prefixes by hand; a
+    """The artifact table in docs/data-and-licensing.md duplicates 8-hex digest prefixes by hand; a
     hand copy is exactly how the superseded run-1 pin went stale (gh#7; filed
     as gh#15 before the 2026-08 history scrub renumbered the issues).
-    Every digest the README quotes must therefore match the
+    Every digest that table quotes must therefore match the
     scripts/download_artifacts.py pin for that file. Nothing is anchored against
     an in-repo copy any more: the Compustat-derived artifacts are gated, so the
     script's pins are the only source of truth.
     Update policy: change scripts/download_artifacts.py first, then make the
-    README rows agree -- this test fails on any drift."""
+    table rows agree -- this test fails on any drift."""
     dl = _load_script("download_artifacts.py")
-    readme = (_ROOT / "README.md").read_text(encoding="utf-8")
+    readme = (_ROOT / "docs" / "data-and-licensing.md").read_text(encoding="utf-8")
     rows = re.findall(r"\|\s*\[?`([A-Za-z0-9_./]+)`\]?[^|]*\|[^|]*\|\s*`([0-9a-f]{8})…`", readme)
     listed: dict[str, set[str]] = {}
     for path, pref in rows:
@@ -395,15 +395,15 @@ def test_readme_artifact_digests_match_script_pins():
     anchors: dict[str, set[str]] = {name: {md5} for name, md5 in dl.ARTIFACTS.items()}
 
     for name, prefs in listed.items():
-        assert name in anchors, f"README table digest for {name}, which is not pinned"
+        assert name in anchors, f"artifact-table digest for {name}, which is not pinned"
         for pref in prefs:
             assert any(full.startswith(pref) for full in anchors[name]), (
-                f"README digest `{pref}…` for {name} does not match the "
+                f"artifact-table digest `{pref}…` for {name} does not match the "
                 f"download_artifacts.py pin")
     for name, md5 in dl.ARTIFACTS.items():
-        assert name in listed, f"{name} is pinned in download_artifacts.py but absent from the README tables"
+        assert name in listed, f"{name} is pinned in download_artifacts.py but absent from the artifact table"
         assert any(md5.startswith(p) for p in listed[name]), \
-            f"README never lists the pinned md5 {md5} for {name}"
+            f"the artifact table never lists the pinned md5 {md5} for {name}"
 
 
 def test_the_gated_repositories_are_the_only_source_named():
@@ -438,16 +438,16 @@ def test_the_gated_repositories_are_the_only_source_named():
 
 
 def test_release_documentation_pdf_matches_the_readme_digest():
-    """The README block says this repository holds the canonical PDF and that a
+    """docs/data-and-licensing.md says this repository holds the canonical PDF and that a
     diverging copy elsewhere is the stale one -- but the digest it quotes is
     prose. Hash the file and hold the prose to it, so the claim cannot rot."""
-    readme = (_ROOT / "README.md").read_text(encoding="utf-8")
+    readme = (_ROOT / "docs" / "data-and-licensing.md").read_text(encoding="utf-8")
     stated = re.findall(r"sha256\s+([0-9a-f]{64})", readme)
-    assert stated, "README no longer states a sha256 for release_documentation.pdf"
+    assert stated, "docs/data-and-licensing.md no longer states a sha256 for release_documentation.pdf"
     pdf = _ROOT / "docs" / "release_documentation.pdf"
     assert pdf.exists(), "docs/release_documentation.pdf is missing from this repository"
     actual = hashlib.sha256(pdf.read_bytes()).hexdigest()
     assert actual in stated, (
-        f"docs/release_documentation.pdf hashes to {actual}, which the README does not "
+        f"docs/release_documentation.pdf hashes to {actual}, which docs/data-and-licensing.md does not "
         f"state (it says {stated}). Regenerating the PDF means updating the digest in "
-        f"BOTH repositories' READMEs.")
+        f"docs/data-and-licensing.md AND the model repository's README.")

@@ -4,7 +4,8 @@ Read [README.md](README.md) first for what the benchmark *is*. This file is the
 set of rules for running it **unattended**. Each one corresponds to a real
 failure that is cheap for a human to notice and expensive for an agent.
 
-Facts about the benchmark live once, in README.md and `task.yaml`, and are linked
+Facts about the benchmark live once, in README.md, the pages under `docs/`, and
+`task.yaml`, and are linked
 from here rather than restated.
 
 ---
@@ -72,7 +73,7 @@ definition is worse than a failing one, because it looks correct.
 Two specific traps:
 
 - **`report-drift` thresholds** live in `checksums.py::DRIFT_THRESHOLDS` and are
-  documented in the README. Widening them to turn a FAIL into a PASS is the same
+  documented in [docs/reproducing.md](docs/reproducing.md). Widening them to turn a FAIL into a PASS is the same
   offence as editing `checksums.json`.
 - **File md5 equality with `checksums.json` is not achievable** from this
   repository, for reasons in `requirements-lock.txt`. A mismatch there is

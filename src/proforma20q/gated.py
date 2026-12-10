@@ -7,8 +7,8 @@ whose licence is non-commercial. They are therefore distributed from gated
 Hugging Face repositories under the Forma Non-Commercial Research Licence
 rather than bundled into an Apache-2.0 tree -- the dataset bundle under the
 WRDS-Conditioned variant, the regularization statistics (which ship with the
-model weights) under the plain variant. See README.md ("Code and data are
-licensed separately") and NOTICE.
+model weights) under the plain variant. See docs/data-and-licensing.md and
+NOTICE.
 
 Both gates are ``auto``: any Hugging Face account can accept the terms and get
 immediate access. The dataset bundle's WRDS condition costs an acceptance
