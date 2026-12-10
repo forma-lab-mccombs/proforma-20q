@@ -1,0 +1,48 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 388" width="760" role="img" aria-label="Full track: R-squared by model, best first">
+<style>.t{font:600 17px system-ui,-apple-system,Segoe UI,sans-serif;fill:#1f2328}.s{font:12.5px system-ui,-apple-system,Segoe UI,sans-serif;fill:#59636e}.n{font:14px system-ui,-apple-system,Segoe UI,sans-serif;fill:#1f2328}.b{font:600 13.5px ui-monospace,SFMono-Regular,Consolas,monospace;fill:#1f2328}.ax{stroke:#8c959f;stroke-width:1}.g{stroke:#8c959f;stroke-width:1}.bg{fill:#ffffff;stroke:#d0d7de}.f0{fill:#1f5fbf}.f1{fill:#6b7a8f}.f2{fill:#a9b4c2}.f3{fill:#2f9e8f}.f4{fill:#d9822b}@media (prefers-color-scheme: dark){.t,.n,.b{fill:#e6edf3}.s{fill:#9198a1}.ax{stroke:#7d8590}.g{stroke:#7d8590}.bg{fill:#0d1117;stroke:#30363d}.f0{fill:#6ea8ff}.f1{fill:#9aa7b8}.f2{fill:#5b6675}.f3{fill:#58c9b9}.f4{fill:#f0a45a}}</style>
+<rect class="bg" x="0.5" y="0.5" width="759" height="387" rx="8"/>
+<text class="t" x="16" y="26">Full track: change-space R², % (higher is better)</text>
+<text class="s" x="16" y="45">379,859,933 scored cells, common to every model on the chart</text>
+<line class="g" x1="264.5" x2="264.5" y1="334" y2="339"/>
+<text class="s" x="264.5" y="350" text-anchor="middle">0</text>
+<line class="g" x1="389.6" x2="389.6" y1="334" y2="339"/>
+<text class="s" x="389.6" y="350" text-anchor="middle">10</text>
+<line class="g" x1="514.7" x2="514.7" y1="334" y2="339"/>
+<text class="s" x="514.7" y="350" text-anchor="middle">20</text>
+<line class="g" x1="639.8" x2="639.8" y1="334" y2="339"/>
+<text class="s" x="639.8" y="350" text-anchor="middle">30</text>
+<text class="n" x="203" y="83" text-anchor="end">Forma (Gaussian)</text>
+<rect class="f0" x="264.5" y="67" width="393.9" height="23" rx="3"/>
+<text class="b" x="666.5" y="83">31.5</text>
+<text class="n" x="203" y="117" text-anchor="end">Random Forest</text>
+<rect class="f1" x="264.5" y="101" width="368.3" height="23" rx="3"/>
+<text class="b" x="640.8" y="117">29.4</text>
+<text class="n" x="203" y="151" text-anchor="end">Elastic Net</text>
+<rect class="f1" x="264.5" y="135" width="353.4" height="23" rx="3"/>
+<text class="b" x="626.0" y="151">28.2</text>
+<text class="n" x="203" y="185" text-anchor="end">Linear network (FFNN)</text>
+<rect class="f1" x="264.5" y="169" width="351.3" height="23" rx="3"/>
+<text class="b" x="623.8" y="185">28.1</text>
+<text class="n" x="203" y="219" text-anchor="end">Large network (FFNN)</text>
+<rect class="f1" x="264.5" y="203" width="298.7" height="23" rx="3"/>
+<text class="b" x="571.3" y="219">23.9</text>
+<text class="n" x="203" y="253" text-anchor="end">Fade / AR(1)</text>
+<rect class="f2" x="264.5" y="237" width="251.8" height="23" rx="3"/>
+<text class="b" x="524.4" y="253">20.1</text>
+<text class="n" x="203" y="287" text-anchor="end">Chronos-2 (mean)</text>
+<rect class="f3" x="264.5" y="271" width="176.1" height="23" rx="3"/>
+<text class="b" x="448.7" y="287">14.1</text>
+<text class="n" x="203" y="321" text-anchor="end">Seasonal random walk</text>
+<rect class="f2" x="215.0" y="305" width="49.5" height="23" rx="3"/>
+<text class="b" x="272.5" y="321">−4.0</text>
+<line class="ax" x1="264.5" x2="264.5" y1="54" y2="334"/>
+<line class="ax" x1="215" x2="690" y1="334" y2="334"/>
+<rect class="f0" x="16" y="364" width="12" height="12" rx="2"/>
+<text class="s" x="33" y="374">Forma</text>
+<rect class="f1" x="91.0" y="364" width="12" height="12" rx="2"/>
+<text class="s" x="108.0" y="374">Machine learning</text>
+<rect class="f2" x="245.2" y="364" width="12" height="12" rx="2"/>
+<text class="s" x="262.2" y="374">Statistical</text>
+<rect class="f3" x="363.4" y="364" width="12" height="12" rx="2"/>
+<text class="s" x="380.4" y="374">Foundation model</text>
+</svg>
