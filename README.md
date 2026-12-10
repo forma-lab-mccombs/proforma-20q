@@ -457,6 +457,124 @@ rows to [`docs/leaderboard/leaderboard.csv`](docs/leaderboard/leaderboard.csv), 
 
 ---
 
+## Evaluating an LLM
+
+`proforma20q llm` runs a new LLM (for example `claude-opus-5-5`, or a new GPT)
+through the paper's elicitation protocol with **your own API key**, and scores it
+with the same `evaluate` code as Forma and the baselines. It needs a build
+(WRDS), the `llm` extra, and a provider key. Sampling, prompt rendering, parsing
+and scoring run offline; only `llm run` without `--dry-run` calls an API.
+
+```bash
+pip install -e '.[llm]'                      # adds the anthropic SDK + httpx
+
+# 1. Build the data (WRDS; see Quickstart). Baselines too, to compare against.
+proforma20q build && proforma20q baselines --which naive,fade
+
+# 2. Draw the LLM sample from your build. Deterministic; prints MATCH when it
+#    reproduces the pinned R14 sample (fingerprint 6959e3be8c6674fa).
+proforma20q llm sample --out results/llm/llm_sample.csv --expect-fingerprint 6959e3be8c6674fa
+
+# 3. Check what would be sent, and roughly how many tokens. No API call.
+proforma20q llm run --model claude-opus-5-5 --sample results/llm/llm_sample.csv --dry-run
+
+# 4. Run it. Default is the provider's native batch API (50% price): submits,
+#    polls, collects. Safe to interrupt and rerun: answered origins are skipped
+#    and an in-flight batch is picked up from its sidecar, never resubmitted.
+export ANTHROPIC_API_KEY=...                 # or OPENAI_API_KEY for --model gpt-...
+proforma20q llm run --model claude-opus-5-5 --sample results/llm/llm_sample.csv \
+    --expect-fingerprint 6959e3be8c6674fa
+
+# 5. Parse, write a standard forecast parquet, price the run, and score it on the
+#    LLM sample next to the baselines.
+proforma20q llm score --model claude-opus-5-5 --sample results/llm/llm_sample.csv \
+    --against baselines
+```
+
+Each run lives in `results/llm/<arm>__<model>/`: `responses.jsonl` (append-only
+archive of every call: completion, thinking summary, usage, stop reason, errors),
+`batch.json` (batch ids), `run_meta.json` (provider, model, effort, thinking
+settings, max tokens, the SHA-256 of the loaded system prompt, the sample
+fingerprint, the package version) and, after `score`, the forecast parquet,
+`score_report.json` and per-metric CSVs. A rerun whose settings differ from
+`run_meta.json` refuses to append; `--overwrite` moves the old files aside.
+
+**Options worth knowing.** `--prompt-version structured` selects the second arm
+(the default, `unstructured`, is the arm in the paper's headline table). `--mode
+sync [--concurrency N]` sends ordinary requests instead of a batch. `--provider`
+is inferred from the model id (`claude*` → Anthropic, `gpt*`/`o*` → OpenAI);
+any other id works with `--provider` set. `--base-url` and `--header 'Name:
+value'` route through a gateway (Portkey and similar); none is required.
+`--openai-api responses` uses OpenAI's Responses API instead of Chat Completions.
+`--limit N` sends a small pilot first. `proforma20q llm prompts` checks the
+shipped prompts against their pinned digests. Library use: `proforma20q.llm.sample.draw_llm_sample`,
+`proforma20q.llm.run.run`, `proforma20q.llm.score.build_forecast`.
+
+**What the pipeline does.** The sample is the paper's var-block design: 133
+firms whose scale account is present at the origin, contiguous blocks of 4–20
+origins per firm, calendar-balanced, seed `20260615` (2,081 origins on R14), plus
+a 200-origin decoding-noise subset (`…__noise.csv`, seed `20260616`). Each origin's
+prompt carries 12 quarters of history in USD millions for the primitives the firm
+reports at the origin, plus its FF48 industry. The model forecasts the primitives
+for up to 20 quarters. The derived items come from the accounting identities, and
+each value is mapped into the benchmark's regularized space at the origin
+quarter: `clip((asinh(k·v/scale) − μ)/σ, ±6)`. An origin that parses fewer than
+half its horizons is dropped as truncated. The scorer is `evaluate_forecasts` on
+the sample's truth rows and the common sample of every model passed in, so an LLM,
+Forma and the baselines are scored on identical cells.
+
+**Reasoning effort is a recorded setting.** `--effort paper` (the default) sends
+`high` to Anthropic and `medium` to OpenAI. `--effort default` sends nothing and
+lets the model decide. Any other value (`low` … `max`) is sent verbatim. Two
+things to know:
+
+- The paper's Claude runs went through a gateway that dropped
+  `output_config.effort`, so they ran at the model default (`high` for those
+  models). That is why `paper` means `high` for Claude.
+- Claude Opus 5.5 defaults to `medium`. With `--effort default` it would run one
+  level below the paper's Claude runs.
+
+Thinking parameters follow the model. Current Claude models get adaptive thinking
+(summarized) plus `output_config.effort`. A fixed 6,000-token thinking budget is
+sent only to the older models that need one (Sonnet 4.5/4.6, Haiku 4.5, Opus
+4.1/4.5). Unknown and future model ids default to adaptive thinking.
+
+**Cost.** A full arm is about 2,081 requests with roughly 4k input tokens each
+(~8–9M input tokens; the dry run prints the estimate; the shared system prompt is
+cached on Anthropic). Most of the bill is output and thinking tokens, which vary
+a lot by model and effort, so pilot with `--limit 25` and read `proforma20q llm
+cost --model …` before the full run. `llm cost` and `llm score` price the
+recorded usage from a small default table of list prices, with the batch discount
+applied in batch mode. A model missing from that table gets no price rather than
+a guess. Pass `--rates my_rates.yaml` for any model or negotiated price:
+
+```yaml
+batch_discount: 0.5            # optional
+models:
+  my-new-model: {input: 3.0, output: 15.0, cache_read: 0.3}   # USD per million tokens
+```
+
+**Comparing with the paper's LLM column: not directly.** The paper's LLM column
+was elicited on a sample drawn from the R13 build (fingerprint
+`5715abbe3f9f5c3f`) and then re-scored on R14. This package draws its sample from
+your R14 build (`6959e3be8c6674fa`): a new sample of 2,081 origins that overlaps
+the paper's only partly. Scores from `llm score` are therefore comparable with
+each other and with Forma and the baselines on the same sample, but not with
+the numbers in the [LLM track table](#llm-track). A fresh WRDS pull is a newer
+Compustat vintage and may not reproduce the pinned fingerprint. `llm sample` then
+prints MISMATCH, and its scores are comparable only with runs on the same sample.
+Reference forecasts for the paper's models on the R14 sample, which would let a
+new model be ranked against them without re-querying, are planned as a gated
+Hugging Face artifact. They are not part of this package yet.
+
+> **Keep LLM-track files out of git.** The sample CSVs list firm identifiers
+> and origins from your build. The dry-run request, `responses.jsonl` (which
+> logs every prompt unless you pass `--no-log-prompts`) and the forecast parquet
+> contain Compustat-derived values. They are written under `results/`, which is
+> git-ignored. Do not move them into the tree or attach them to a PR.
+
+---
+
 ## Reproducing the canonical build
 
 Compustat is **revised over time**, so a fresh WRDS pull today will not be

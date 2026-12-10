@@ -9,3 +9,9 @@
 *.parquet binary
 *.npy binary
 *.pdf binary
+
+# The LLM system-prompt arms ship BYTE-EXACT (the paper's two arms, copied from
+# the companion repo's scripts/llm/prompts/). Suppress all line-ending /
+# encoding normalization so their bytes never change on checkout; the md5s are
+# pinned in proforma20q/llm/prompt.py and checked by tests/test_llm_prompt.py.
+src/proforma20q/llm/prompts/** -text

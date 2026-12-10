@@ -56,6 +56,12 @@ whether the file is checked out with LF or CRLF endings.
 `tests/test_prompt_hashes.py` enforces both anchors in CI, so a prompt cannot
 drift from its documented hash silently.
 
+> **Since the LLM track (`proforma20q llm`, see the README section "Evaluating an
+> LLM") the package ships its own copies of these two prompts**
+> (`src/proforma20q/llm/prompts/`, byte-identical to the files here) and loads
+> them exactly as described above; `tests/test_llm_prompt.py` checks both. The
+> note below concerns the paper's original research harness.
+>
 > **The elicitation harness itself is not in this repository.** It lives with the
 > model code, so the load semantics described above cannot be checked here and
 > could in principle drift from the real harness. They are recorded rather than
