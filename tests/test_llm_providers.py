@@ -7,6 +7,7 @@ import pytest
 
 httpx = pytest.importorskip("httpx")
 
+from llm_synth import no_network  # noqa: F401,E402
 from proforma20q.llm import providers as PV  # noqa: E402
 
 
@@ -316,3 +317,193 @@ def test_anthropic_sync_uses_sdk_stream_with_thinking_in_extra_body():
     assert sdk.kwargs["extra_body"] == {"thinking": {"type": "adaptive", "display": "summarized"},
                                         "output_config": {"effort": "high"}}
     assert "thinking" not in sdk.kwargs and sdk.kwargs["model"] == "claude-opus-5-5"
+
+
+# ---------------------------------------------------------------------------
+# review regressions
+# ---------------------------------------------------------------------------
+def test_effort_keywords_case_insensitive_and_none_passes_through():
+    assert PV.resolve_effort("anthropic", "PAPER") == "high"
+    assert PV.resolve_effort("openai", " Default ") is None
+    assert PV.resolve_effort("openai", "none") == "none"          # a real OpenAI level
+    b = PV.OpenAIProvider(model="gpt-5.5", api_key="k", effort="none").request_body("S", "U")
+    assert b["reasoning_effort"] == "none"
+
+
+@pytest.mark.parametrize("model,budget", [
+    ("claude-opus-4-1", True), ("claude-opus-4-1-20250805", True),
+    ("claude-opus-4-10", False), ("claude-sonnet-4-60", False), ("claude-haiku-4-5", True),
+    ("gw/claude-sonnet-4-6", True), ("claude-opus-4-5x", True)])
+def test_budget_model_match_is_a_whole_version_token(model, budget):
+    tp = PV.anthropic_thinking_params(model, "high")
+    assert (tp["thinking"]["type"] == "enabled") is budget
+
+
+def test_opus_4_1_max_tokens_capped():
+    p = PV.AnthropicProvider(model="claude-opus-4-1-20250805", api_key="k")
+    assert p.max_tokens == 32000 and p.request_params("s", "u")["max_tokens"] == 32000
+    assert p.describe()["max_tokens_requested"] == 64000
+    assert PV.AnthropicProvider(model="claude-opus-4-10", api_key="k").max_tokens == 64000
+
+
+def test_api_and_sdk_versions_recorded_and_used_by_raw_paths():
+    p = PV.AnthropicProvider(model="claude-opus-5-5", api_key="k")
+    d = p.describe()
+    assert d["anthropic_version"] == PV.anthropic_api_version()
+    assert p.headers()["anthropic-version"] == d["anthropic_version"]
+    assert "sdk_version" in d
+
+
+def test_check_credentials_is_up_front_and_offline():
+    with pytest.raises(PV.ProviderError, match="ANTHROPIC_API_KEY"):
+        PV.AnthropicProvider(model="claude-opus-5-5").check_credentials()
+    with pytest.raises(PV.ProviderError, match="OPENAI_API_KEY"):
+        PV.OpenAIProvider(model="gpt-5.5").check_credentials()
+
+
+def _sse(events):
+    return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
+
+
+SSE_EVENTS = [
+    {"type": "message_start", "message": {"id": "m", "role": "assistant", "content": [],
+                                          "usage": {"input_tokens": 7, "output_tokens": 1,
+                                                    "cache_read_input_tokens": 5}}},
+    {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}},
+    {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "hm"}},
+    {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "s"}},
+    {"type": "content_block_stop", "index": 0},
+    {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}},
+    {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Q1: "}},
+    {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "a=1"}},
+    {"type": "content_block_stop", "index": 1},
+    {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 42}},
+    {"type": "message_stop"},
+]
+
+
+def test_accumulate_sse():
+    msg = PV.accumulate_sse(_sse(SSE_EVENTS).splitlines())
+    c = PV.AnthropicProvider.parse_message("x", msg)
+    assert c.text == "Q1: a=1" and c.thinking == "hm" and c.stop_reason == "end_turn"
+    assert c.usage["output_tokens"] == 42 and c.usage["cache_read_input_tokens"] == 5
+    with pytest.raises(PV.ProviderError, match="overloaded"):
+        PV.accumulate_sse(["data: " + json.dumps({"type": "error", "error": {
+            "type": "overloaded_error", "message": "overloaded"}})])
+
+
+def test_gateway_sync_without_key_never_builds_the_sdk(monkeypatch):
+    """--base-url + --header, no key: plain HTTP with only the given headers --
+    even with an ambient ANTHROPIC_AUTH_TOKEN, and with the SDK unusable."""
+    anthropic = pytest.importorskip("anthropic")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "ambient-secret")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://ambient.example")
+
+    def boom(*a, **k):
+        raise AssertionError("SDK constructed in gateway mode")
+    monkeypatch.setattr(anthropic, "Anthropic", boom)
+    seen = {}
+
+    def handler(req):
+        seen["url"] = str(req.url)
+        seen["headers"] = dict(req.headers)
+        seen["body"] = json.loads(req.content)
+        return httpx.Response(200, text=_sse(SSE_EVENTS),
+                              headers={"content-type": "text/event-stream"})
+
+    p = PV.AnthropicProvider(model="claude-opus-5-5", base_url="https://gw.example",
+                             extra_headers=["x-portkey-api-key: pk"], http_client=_client(handler))
+    c = p.complete("SYS", "USER", "cid")
+    assert c.text == "Q1: a=1" and c.custom_id == "cid"
+    assert seen["url"] == "https://gw.example/v1/messages" and seen["body"]["stream"] is True
+    h = {k.lower(): v for k, v in seen["headers"].items()}
+    assert h["x-portkey-api-key"] == "pk"
+    assert "x-api-key" not in h and "authorization" not in h
+    assert "ambient-secret" not in json.dumps(seen)
+
+
+def test_gateway_sync_retries_then_fails_cleanly():
+    calls = {"n": 0}
+
+    def handler(req):
+        calls["n"] += 1
+        return httpx.Response(529 if calls["n"] == 1 else 400, text="bad request")
+
+    p = PV.AnthropicProvider(model="claude-opus-5-5", base_url="https://gw.example",
+                             extra_headers={"x-gw": "1"}, http_client=_client(handler))
+    p._sleep = lambda s: None
+    with pytest.raises(PV.ProviderError, match="HTTP 400"):
+        p.complete("S", "U", "c")
+    assert calls["n"] == 2
+
+
+def test_sdk_client_gets_explicit_key_and_base_and_omits_bearer(monkeypatch):
+    anthropic = pytest.importorskip("anthropic")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "ambient-secret")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://ambient.example")
+    captured = {}
+
+    class Spy:
+        def __init__(self, **kw):
+            captured.update(kw)
+    monkeypatch.setattr(anthropic, "Anthropic", Spy)
+    PV.AnthropicProvider(model="claude-opus-5-5", api_key="sk-explicit")._sdk()
+    assert captured["api_key"] == "sk-explicit"
+    assert captured["base_url"] == PV.ANTHROPIC_BASE
+    assert isinstance(captured["default_headers"]["Authorization"], anthropic.Omit)
+
+
+def test_sdk_sync_on_the_wire_sends_only_the_key(monkeypatch):
+    """The real SDK (0.x/1.x, which accept an httpx client) over a mock
+    transport: the request carries x-api-key only, at the default base URL."""
+    anthropic = pytest.importorskip("anthropic")
+    if int(anthropic.__version__.split(".")[0]) >= 2:
+        pytest.skip("SDK 2.x sends through its own bundled transport")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "ambient-secret")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://ambient.example")
+    seen = {}
+
+    def handler(req):
+        seen["url"] = str(req.url)
+        seen["headers"] = {k.lower(): v for k, v in req.headers.items()}
+        seen["body"] = json.loads(req.content)
+        return httpx.Response(200, text=_sse(SSE_EVENTS),
+                              headers={"content-type": "text/event-stream"})
+
+    real = anthropic.Anthropic
+
+    def with_mock(**kw):
+        return real(http_client=httpx.Client(transport=httpx.MockTransport(handler)), **kw)
+    monkeypatch.setattr(anthropic, "Anthropic", with_mock)
+    c = PV.AnthropicProvider(model="claude-opus-5-5", api_key="sk-explicit").complete("S", "U", "c")
+    assert c.text == "Q1: a=1" and c.thinking == "hm"
+    assert seen["url"].startswith("https://api.anthropic.com/v1/messages")
+    assert seen["headers"]["x-api-key"] == "sk-explicit" and "authorization" not in seen["headers"]
+    assert seen["body"]["thinking"]["type"] == "adaptive"
+    assert seen["body"]["output_config"] == {"effort": "high"}
+
+
+def test_gateway_batch_results_fetched_through_the_gateway():
+    urls = []
+
+    def handler(req):
+        urls.append(str(req.url))
+        return httpx.Response(200, text="")
+
+    p = PV.AnthropicProvider(model="claude-opus-5-5", base_url="https://gw.example",
+                             extra_headers={"x-gw": "1"}, http_client=_client(handler))
+    list(p.iter_batch_results({"id": "msgbatch_9", "results_url":
+                               "https://api.anthropic.com/v1/messages/batches/msgbatch_9/results"}))
+    assert urls == ["https://gw.example/v1/messages/batches/msgbatch_9/results"]
+    direct = PV.AnthropicProvider(model="claude-opus-5-5", api_key="k", http_client=_client(handler))
+    list(direct.iter_batch_results({"id": "b", "results_url": "https://files.example/r"}))
+    assert urls[-1] == "https://files.example/r"
+
+
+def test_openai_batch_problem_reports_errors():
+    p = PV.OpenAIProvider(model="gpt-5.5", api_key="k")
+    assert p.batch_problem({"status": "completed"}) is None
+    msg = p.batch_problem({"status": "failed", "errors": {"data": [
+        {"code": "invalid_request", "message": "bad model", "line": 1}]}})
+    assert "failed" in msg and "bad model" in msg and "line 1" in msg
+    assert "no error detail" in p.batch_problem({"status": "expired"})

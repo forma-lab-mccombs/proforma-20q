@@ -6,7 +6,7 @@ import pathlib
 
 import pandas as pd
 import pytest
-from llm_synth import TAG, write_build
+from llm_synth import TAG, write_build, no_network  # noqa: F401
 
 from proforma20q.llm import prompt as P
 from proforma20q.llm.sample import BuildPaths

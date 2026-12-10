@@ -14,7 +14,10 @@ as part of a native batch, and normalizes every result to a
   ``/v1/batches``, poll, download the output and error files).
 
 ``base_url`` (and ``extra_headers``) point either adapter at a gateway such as
-Portkey; no gateway is required.
+Portkey; no gateway is required. Anthropic's base URL is the root WITHOUT
+``/v1``; OpenAI's INCLUDES it. With a gateway header and no Anthropic key, sync
+calls are streamed over plain ``httpx`` carrying only the given headers -- the
+SDK is never constructed, so it cannot resolve an ambient credential.
 
 **Reasoning effort is an explicit, recorded setting.** ``effort='paper'`` (the
 default) resolves to the setting the paper's runs effectively used:
@@ -41,6 +44,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 from dataclasses import asdict, dataclass, field
 from typing import Iterable, Iterator
@@ -48,6 +52,12 @@ from typing import Iterable, Iterator
 DEFAULT_MAX_OUTPUT_TOKENS = 64000
 MEDIUM_THINKING_BUDGET = 6000
 ANTHROPIC_BASE = "https://api.anthropic.com"
+# The ``anthropic-version`` header of the raw-HTTP paths (batches, and sync
+# calls without an API key). It follows the installed SDK's own default so sync
+# and batch requests use ONE API version (SDK 0.x/1.x: 2023-06-01; SDK 2.x:
+# 2026-10-21); this fallback applies when the SDK is not installed. The request
+# bodies built here (no sampling parameters, no documents, no citations) are
+# valid under both.
 ANTHROPIC_VERSION = "2023-06-01"
 OPENAI_BASE = "https://api.openai.com/v1"
 BATCH_HTTP_TIMEOUT_S = 120.0
@@ -55,14 +65,59 @@ SYNC_TIMEOUT_S = 600.0
 RETRY_STATUSES = (429, 500, 502, 503, 504, 529)
 
 PAPER_EFFORT = {"anthropic": "high", "openai": "medium"}
-OMIT_EFFORT = ("default", "none", "omit", "")
+# Keywords meaning "send no effort field". Not "none": OpenAI accepts
+# reasoning_effort="none" as a real level, so it is passed through verbatim.
+OMIT_EFFORT = ("default", "omit", "")
 
 # Substrings of Anthropic model ids that take a fixed budget_tokens cap instead
 # of adaptive thinking. Everything else (including any unknown id) is adaptive.
+# Matched as whole version tokens (see _model_is): "opus-4-1" matches
+# claude-opus-4-1 and claude-opus-4-1-20250805, never claude-opus-4-10.
 BUDGET_TOKENS_MODELS = (
     "sonnet-4-6",                                       # adaptive runs away -> bound it
     "haiku-4-5", "sonnet-4-5", "opus-4-5", "opus-4-1",  # adaptive-incapable
 )
+
+# Models whose maximum output is below DEFAULT_MAX_OUTPUT_TOKENS: max_tokens is
+# capped (and the cap recorded) instead of sending a request the API rejects.
+MAX_OUTPUT_CAPS = {"opus-4-1": 32000}
+
+
+def _model_is(model: str, key: str) -> bool:
+    """True when ``key`` (e.g. ``opus-4-1``) occurs in ``model`` as a whole
+    version token: not preceded by a letter/digit, not followed by a digit."""
+    return re.search(r"(?<![0-9a-z])" + re.escape(key) + r"(?![0-9])", (model or "").lower()) is not None
+
+
+def anthropic_sdk_version() -> str | None:
+    try:
+        import anthropic
+    except ImportError:
+        return None
+    return getattr(anthropic, "__version__", None)
+
+
+_API_VERSION_CACHE: list = []
+
+
+def anthropic_api_version() -> str:
+    """The ``anthropic-version`` the installed SDK sends (read from a client
+    built with a placeholder key; no network), else ANTHROPIC_VERSION."""
+    if _API_VERSION_CACHE:
+        return _API_VERSION_CACHE[0]
+    v = None
+    try:
+        import anthropic
+        c = anthropic.Anthropic(api_key="probe", base_url="http://127.0.0.1:9")
+        v = (getattr(c, "default_headers", None) or {}).get("anthropic-version")
+        try:
+            c.close()
+        except Exception:  # noqa: BLE001
+            pass
+    except Exception:  # noqa: BLE001 - SDK missing or changed: fall back
+        v = None
+    _API_VERSION_CACHE.append(v if isinstance(v, str) and v else ANTHROPIC_VERSION)
+    return _API_VERSION_CACHE[0]
 
 
 class ProviderError(RuntimeError):
@@ -80,9 +135,9 @@ def _httpx():
 def resolve_effort(provider: str, effort: str | None) -> str | None:
     """``'paper'``/None -> the paper-comparable level; ``'default'`` -> None
     (send nothing); anything else verbatim."""
-    if effort is None or effort == "paper":
+    if effort is None or effort.strip().lower() == "paper":
         return PAPER_EFFORT[provider]
-    if effort.lower() in OMIT_EFFORT:
+    if effort.strip().lower() in OMIT_EFFORT:
         return None
     return effort
 
@@ -98,8 +153,7 @@ def infer_provider(model: str) -> str | None:
 
 def anthropic_thinking_params(model: str, effort: str | None) -> dict:
     """Request-body fragment for thinking (and effort), model-aware."""
-    m = (model or "").lower()
-    if any(t in m for t in BUDGET_TOKENS_MODELS):
+    if any(_model_is(model, t) for t in BUDGET_TOKENS_MODELS):
         return {"thinking": {"type": "enabled", "budget_tokens": MEDIUM_THINKING_BUDGET,
                              "display": "summarized"}}
     out: dict = {"thinking": {"type": "adaptive", "display": "summarized"}}
@@ -166,6 +220,15 @@ class Provider:
             raise ProviderError(f"{self.key_env} is not set (or pass --header for a gateway)")
         return k
 
+    def check_credentials(self) -> None:
+        """Raise ProviderError once, up front, when no credential is configured
+        (no network call)."""
+        self.key()
+
+    def batch_problem(self, status: dict) -> str | None:
+        """A reason string when a finished batch did not complete normally."""
+        return None
+
     @property
     def http(self):
         if self.http_client is None:
@@ -224,12 +287,27 @@ class AnthropicProvider(Provider):
     key_env = "ANTHROPIC_API_KEY"
     default_base = ANTHROPIC_BASE
 
+    def __post_init__(self):
+        super().__post_init__()
+        self.max_tokens_requested = self.max_tokens
+        for key, cap in MAX_OUTPUT_CAPS.items():
+            if _model_is(self.model, key) and self.max_tokens > cap:
+                print(f"  NOTE: {self.model} allows at most {cap:,} output tokens; "
+                      f"max_tokens capped from {self.max_tokens:,} to {cap:,}")
+                self.max_tokens = cap
+
     @property
     def base(self) -> str:
+        """Root URL WITHOUT /v1 (paths append /v1/...), e.g. a gateway's
+        https://api.portkey.ai."""
         return (self.base_url or ANTHROPIC_BASE).rstrip("/")
 
+    @property
+    def api_version(self) -> str:
+        return anthropic_api_version()
+
     def headers(self) -> dict:
-        h = {"anthropic-version": ANTHROPIC_VERSION, "content-type": "application/json"}
+        h = {"anthropic-version": self.api_version, "content-type": "application/json"}
         k = self.key()
         if k:
             h["x-api-key"] = k
@@ -244,6 +322,10 @@ class AnthropicProvider(Provider):
         tp = self.thinking_params()
         d["thinking"] = tp["thinking"]
         d["effort_sent"] = (tp.get("output_config") or {}).get("effort")
+        d["anthropic_version"] = self.api_version
+        d["sdk_version"] = anthropic_sdk_version()
+        if self.max_tokens_requested != self.max_tokens:
+            d["max_tokens_requested"] = self.max_tokens_requested
         return d
 
     def request_params(self, system: str, user: str) -> dict:
@@ -291,25 +373,58 @@ class AnthropicProvider(Provider):
 
     # -- sync -----------------------------------------------------------------
     def _sdk(self):
+        """The SDK client, used only with an explicit API key. Everything is
+        passed explicitly -- key, base URL -- and the bearer header is omitted,
+        so the SDK never adds an ambient credential (ANTHROPIC_AUTH_TOKEN, a
+        CLI profile) or an ambient ANTHROPIC_BASE_URL."""
         if self.sdk_client is None:
             try:
                 import anthropic
             except ImportError as e:
                 raise ProviderError("sync Anthropic calls need the SDK: "
                                     "pip install 'proforma-20q[llm]'") from e
+            headers = {"Authorization": anthropic.Omit(), **self.extra_headers}
             self.sdk_client = anthropic.Anthropic(
-                api_key=self.key() or None, base_url=self.base_url,
-                default_headers=self.extra_headers or None,
+                api_key=self.key(), base_url=self.base, default_headers=headers,
                 timeout=SYNC_TIMEOUT_S, max_retries=3)
         return self.sdk_client
 
     def complete(self, system: str, user: str, custom_id: str | None = None) -> Completion:
+        if self.sdk_client is None and not (self.api_key or os.environ.get(self.key_env)):
+            # Gateway mode (credential in --header only): plain streamed HTTP
+            # with exactly the headers given -- the SDK is never constructed,
+            # so it cannot resolve or send a credential of its own.
+            return self._complete_http(system, user, custom_id)
         p = self.request_params(system, user)
         extra = {k: p.pop(k) for k in ("thinking", "output_config") if k in p}
         with self._sdk().messages.stream(**p, extra_body=extra) as stream:
             msg = stream.get_final_message()
         d = msg.to_dict() if hasattr(msg, "to_dict") else msg.model_dump()
         return self.parse_message(custom_id, d)
+
+    def _complete_http(self, system: str, user: str, custom_id: str | None) -> Completion:
+        httpx = _httpx()
+        body = {**self.request_params(system, user), "stream": True}
+        delay = 5.0
+        for attempt in range(4):
+            try:
+                with self.http.stream("POST", f"{self.base}/v1/messages", headers=self.headers(),
+                                      json=body, timeout=SYNC_TIMEOUT_S) as r:
+                    if r.status_code in RETRY_STATUSES and attempt < 3:
+                        r.read()
+                        self._sleep(delay)
+                        delay *= 2
+                        continue
+                    if r.status_code != 200:
+                        r.read()
+                        raise ProviderError(f"messages failed: HTTP {r.status_code} -- {r.text[:500]}")
+                    return self.parse_message(custom_id, accumulate_sse(r.iter_lines()))
+            except httpx.HTTPError:
+                if attempt == 3:
+                    raise
+                self._sleep(delay)
+                delay *= 2
+        raise ProviderError("unreachable")
 
     # -- batch ----------------------------------------------------------------
     def submit_batch(self, items: Iterable[tuple[str, str, str]]) -> dict:
@@ -347,8 +462,16 @@ class AnthropicProvider(Provider):
         return status.get("processing_status") == "ended"
 
     def iter_batch_results(self, status: dict) -> Iterator[Completion]:
-        url = status.get("results_url") or f"{self.base}/v1/messages/batches/{status['id']}/results"
+        own = f"{self.base}/v1/messages/batches/{status['id']}/results"
+        # Through a gateway, the server's results_url points past it (straight
+        # at the provider); always fetch through the configured base.
+        url = own if self.base_url else (status.get("results_url") or own)
         yield from self._iter_jsonl(url, "batch results", self.parse_batch_line)
+
+    def batch_problem(self, status: dict) -> str | None:
+        if status.get("cancel_initiated_at") or status.get("processing_status") == "canceling":
+            return "batch was canceled (unprocessed requests come back as 'canceled')"
+        return None
 
 
 # ===========================================================================
@@ -369,6 +492,8 @@ class OpenAIProvider(Provider):
 
     @property
     def base(self) -> str:
+        """Root URL INCLUDING /v1 (paths append /files, /batches, ...), e.g.
+        https://api.openai.com/v1 or a gateway's https://api.portkey.ai/v1."""
         return (self.base_url or OPENAI_BASE).rstrip("/")
 
     @property
@@ -524,6 +649,16 @@ class OpenAIProvider(Provider):
     def batch_done(cls, status: dict) -> bool:
         return status.get("status") in cls.TERMINAL
 
+    def batch_problem(self, status: dict) -> str | None:
+        st = status.get("status")
+        if st == "completed":
+            return None
+        errs = (status.get("errors") or {}).get("data") or []
+        detail = "; ".join(f"{e.get('code') or ''} {e.get('message') or ''}".strip()
+                           + (f" (line {e['line']})" if e.get("line") is not None else "")
+                           for e in errs[:5])
+        return f"batch {st}" + (f": {detail}" if detail else " (no error detail returned)")
+
     def iter_batch_results(self, status: dict) -> Iterator[Completion]:
         seen: set = set()
         for key in ("output_file_id", "error_file_id"):
@@ -536,6 +671,45 @@ class OpenAIProvider(Provider):
                     continue
                 seen.add(c.custom_id)
                 yield c
+
+
+def accumulate_sse(lines) -> dict:
+    """Fold a Messages API event stream (``data: {...}`` lines) into the final
+    message dict -- the shape :meth:`AnthropicProvider.parse_message` reads."""
+    msg: dict = {"content": [], "usage": {}}
+    blocks: dict[int, dict] = {}
+    for line in lines:
+        line = line.strip() if isinstance(line, str) else line.decode("utf-8").strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if not data or data == "[DONE]":
+            continue
+        ev = json.loads(data)
+        t = ev.get("type")
+        if t == "message_start":
+            m = ev.get("message") or {}
+            msg.update({k: v for k, v in m.items() if k != "content"})
+            msg["usage"] = dict(m.get("usage") or {})
+        elif t == "content_block_start":
+            blocks[ev["index"]] = dict(ev.get("content_block") or {})
+        elif t == "content_block_delta":
+            b = blocks.setdefault(ev["index"], {})
+            d = ev.get("delta") or {}
+            if d.get("type") == "text_delta":
+                b["text"] = b.get("text", "") + d.get("text", "")
+            elif d.get("type") == "thinking_delta":
+                b["thinking"] = b.get("thinking", "") + d.get("thinking", "")
+        elif t == "message_delta":
+            d = ev.get("delta") or {}
+            if "stop_reason" in d:
+                msg["stop_reason"] = d["stop_reason"]
+            msg["usage"].update({k: v for k, v in (ev.get("usage") or {}).items() if v is not None})
+        elif t == "error":
+            err = ev.get("error") or {}
+            raise ProviderError(f"stream error: {err.get('type')}: {err.get('message')}")
+    msg["content"] = [blocks[i] for i in sorted(blocks)]
+    return msg
 
 
 def make_provider(provider: str | None, model: str, **kw) -> Provider:

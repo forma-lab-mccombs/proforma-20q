@@ -2,13 +2,35 @@
 random firms, random values, flat regularization statistics."""
 from __future__ import annotations
 
+import socket
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from proforma20q.llm.identities import DERIVED, PRIMITIVES
 from proforma20q.llm.sample import q_to_period
+
+AMBIENT_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+               "ANTHROPIC_PROFILE", "OPENAI_API_KEY", "OPENAI_BASE_URL")
+
+
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    """Every LLM test runs with real sockets disabled -- whatever library opens
+    them (httpx, the SDK's own bundled transport, anything else) -- and with
+    no ambient credentials, so a test can never reach a provider or bill."""
+    def refuse(*a, **k):
+        raise RuntimeError("network access attempted in an LLM-track test")
+    monkeypatch.setattr(socket.socket, "connect", refuse)
+    monkeypatch.setattr(socket.socket, "connect_ex", refuse)
+    monkeypatch.setattr(socket, "create_connection", refuse)
+    monkeypatch.setattr(socket, "getaddrinfo", refuse)
+    for k in AMBIENT_ENV:
+        monkeypatch.delenv(k, raising=False)
+    yield
+
 
 TAG = "synthtag"
 SUFFIX = f"pf_full__{TAG}"

@@ -4,7 +4,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 import pytest
-from llm_synth import TAG, synthetic_tuple, write_build
+from llm_synth import TAG, synthetic_tuple, write_build, no_network  # noqa: F401
 
 from proforma20q.llm import sample as S
 

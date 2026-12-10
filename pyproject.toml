@@ -53,8 +53,9 @@ wrds = ["wrds"]
 data = ["huggingface_hub>=0.23"]
 # The LLM track (`proforma20q llm run`): the Anthropic SDK for sync Claude calls
 # and httpx for the native batch APIs and OpenAI. Sampling, prompt rendering,
-# parsing and scoring need neither; both are imported lazily.
-llm = ["anthropic>=0.40", "httpx>=0.27"]
+# parsing and scoring need neither; both are imported lazily. anthropic>=0.47:
+# the first SDK release with extended-thinking stream events (thinking_delta).
+llm = ["anthropic>=0.47", "httpx>=0.27"]
 dev = ["pytest>=7", "pyarrow", "huggingface_hub>=0.23", "httpx>=0.27"]
 
 [project.scripts]

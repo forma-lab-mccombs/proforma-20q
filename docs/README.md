@@ -58,7 +58,8 @@ drift from its documented hash silently.
 
 > **Since the LLM track (`proforma20q llm`, see the README section "Evaluating an
 > LLM") the package ships its own copies of these two prompts**
-> (`src/proforma20q/llm/prompts/`, byte-identical to the files here) and loads
+> (`src/proforma20q/llm/prompts/`; byte-exact copies of the paper harness's
+> files, CRLF line endings; identical to the files here after loading) and loads
 > them exactly as described above; `tests/test_llm_prompt.py` checks both. The
 > note below concerns the paper's original research harness.
 >

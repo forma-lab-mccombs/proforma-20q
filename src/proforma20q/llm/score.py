@@ -36,7 +36,7 @@ from .identities import derive_all
 from .parse import min_required_horizons, parse_response
 from .prompt import PreparedOrigin
 from .run import RESPONSES, RUN_META, prepare_origins, read_archive, successful
-from .sample import BuildPaths, read_sample
+from .sample import BuildPaths, origins_fingerprint, read_sample
 
 MAX_ABS_ZSCORE = 6.0
 
@@ -131,6 +131,11 @@ def build_forecast(run_dir, processed, tag: str | None = None, sample_path=None,
     if sample_path is None:
         raise ValueError("pass the sample file the run used (--sample)")
     sample = read_sample(sample_path)
+    fp = origins_fingerprint(sample)
+    if meta.get("sample_fingerprint") and fp != meta["sample_fingerprint"]:
+        raise ValueError(
+            f"ERROR: --sample {sample_path} hashes to {fp}, but the run was made on sample "
+            f"{meta['sample_fingerprint']}. Pass the sample file the run used.")
     origins, skipped = prepare_origins(paths, sample, industry=meta.get("industry", True),
                                        present_in_q0=meta.get("present_in_q0", True),
                                        tuple_frame=tuple_frame)
@@ -146,6 +151,10 @@ def build_forecast(run_dir, processed, tag: str | None = None, sample_path=None,
         rec = answered.get(o.custom_id)
         if rec is None:
             drops["unanswered"] = drops.get("unanswered", 0) + 1
+            continue
+        if not rec.get("completion"):
+            why = "refusal" if rec.get("stop_reason") == "refusal" else "empty_completion"
+            drops[why] = drops.get(why, 0) + 1
             continue
         if rec.get("stop_reason") in ("max_tokens", "length", "max_output_tokens"):
             n_trunc += 1

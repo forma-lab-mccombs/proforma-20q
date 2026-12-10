@@ -90,6 +90,7 @@ def _provider(args):
 
 
 def cmd_run(args) -> int:
+    from .providers import ProviderError
     from .run import RunConfig, run
     try:
         provider = _provider(args)
@@ -106,6 +107,11 @@ def cmd_run(args) -> int:
         run(cfg, provider)
     except FileNotFoundError as e:
         print(str(e), file=sys.stderr)
+        return 2
+    except ProviderError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        print("  Nothing was billed for the request that failed; rerun the same command once "
+              "fixed (answered origins are kept).", file=sys.stderr)
         return 2
     return 0
 
@@ -133,7 +139,7 @@ def cmd_score(args) -> int:
     meta = json.loads((run_dir / RUN_META).read_text(encoding="utf-8"))
     try:
         df, report = build_forecast(run_dir, args.processed, args.tag, args.sample)
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ValueError) as e:
         print(str(e), file=sys.stderr)
         return 2
     name = forecast_name(run_dir)
@@ -149,7 +155,7 @@ def cmd_score(args) -> int:
           f"{report['n_truncated_completions']}")
     cost = summarize_cost(read_archive(run_dir / RESPONSES), meta["model"],
                           batch=meta.get("mode") == "batch", rates_path=args.rates,
-                          max_tokens=meta.get("max_tokens"))
+                          max_tokens=meta.get("max_tokens"))   # priced per record by batch_id
     report["cost"] = cost
     _print_cost(cost)
 
@@ -194,7 +200,9 @@ def _print_cost(c: dict) -> None:
     if c["cost_usd"] is None:
         print(f"  cost: unknown -- {c['note']}")
     else:
-        print(f"  cost: ${c['cost_usd']:.2f} at {c['pricing']} rates (x{c['multiplier']} of list)"
+        how = (f"x{c['multiplier']} of list" if c.get("multiplier") is not None
+               else f"batch calls x{c['batch_discount']}, sync calls at list")
+        print(f"  cost: ${c['cost_usd']:.2f} at {c['pricing']} rates ({how})"
               + (f"; ${c['cost_per_call_usd']:.4f}/call" if c["cost_per_call_usd"] else ""))
     if c.get("near_max_tokens_calls"):
         print(f"  WARNING: {c['near_max_tokens_calls']} call(s) used >= 94% of max_tokens "
@@ -260,7 +268,10 @@ def add_llm_parser(sub) -> None:
     r.add_argument("--mode", choices=["batch", "sync"], default="batch",
                    help="batch (default; native batch API, ~50%% cheaper, async) or sync")
     r.add_argument("--concurrency", type=int, default=1, help="sync mode: parallel requests")
-    r.add_argument("--base-url", default=None, help="API base URL (e.g. a gateway); default the provider's")
+    r.add_argument("--base-url", default=None,
+                   help="API base URL, e.g. a gateway. Anthropic: the root WITHOUT /v1 "
+                        "(default https://api.anthropic.com); OpenAI: INCLUDING /v1 "
+                        "(default https://api.openai.com/v1)")
     r.add_argument("--header", action="append", default=None,
                    help="extra HTTP header 'Name: value' (repeatable; e.g. gateway auth)")
     r.add_argument("--openai-api", choices=["chat", "responses"], default=None,

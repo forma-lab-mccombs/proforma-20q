@@ -19,8 +19,9 @@ One run = one (prompt arm, model) pair over one sample. Its files live in
     were collected). A rerun polls an uncollected batch instead of resubmitting
     it -- no double spend.
 
-Resuming is the default: origins with a successful completion in the archive
-are skipped; errored origins are retried.
+Resuming is the default: origins the model answered (with text -- truncated
+replies included -- or with a refusal) are skipped and never re-sent; origins
+whose call errored or came back empty are retried.
 """
 from __future__ import annotations
 
@@ -43,7 +44,7 @@ from .prompt import (
     sha256_hex,
     short_sha,
 )
-from .providers import AnthropicProvider, Completion, Provider
+from .providers import AnthropicProvider, Completion, Provider, ProviderError
 from .sample import (
     R14_SAMPLE_FINGERPRINT,
     BuildPaths,
@@ -60,7 +61,7 @@ DRY_RUN_REQUEST = "dry_run_request.json"
 # Run-meta keys that must agree for a resume to append to the same archive.
 IDENTITY_KEYS = ("provider", "model", "effort", "thinking", "max_tokens", "api_mode",
                  "prompt_version", "system_prompt_sha256", "sample_fingerprint",
-                 "industry", "present_in_q0")
+                 "industry", "present_in_q0", "build_suffix")
 
 
 def sanitize(s: str) -> str:
@@ -88,11 +89,18 @@ def read_archive(path) -> list[dict]:
     return out
 
 
+def answered(rec: dict) -> bool:
+    """A record is an answer -- never re-sent -- when the model replied: with
+    text (truncated replies included) or with a refusal. Transport/API errors
+    and empty replies are retried by the next run."""
+    return bool(rec.get("completion")) or rec.get("stop_reason") == "refusal"
+
+
 def successful(records: list[dict]) -> dict[str, dict]:
-    """custom_id -> the LAST record carrying a completion."""
+    """custom_id -> the LAST answering record (see :func:`answered`)."""
     best: dict[str, dict] = {}
     for r in records:
-        if r.get("completion"):
+        if answered(r):
             best[r["custom_id"]] = r
     return best
 
@@ -183,14 +191,33 @@ def build_meta(cfg: RunConfig, provider: Provider, system_prompt: str, fingerpri
     }
 
 
-def _check_meta(run_dir: Path, meta: dict, overwrite: bool) -> None:
+def _uncollected(sc: dict) -> list[dict]:
+    return [b for b in sc["batches"] if not b.get("collected")]
+
+
+def _check_meta(run_dir: Path, meta: dict, overwrite: bool, dry_run: bool = False) -> bool:
+    """Compare the settings with the archived run. Returns True when a
+    ``run_meta.json`` exists and matches (so it is left untouched)."""
     p = run_dir / RUN_META
     if not p.exists():
-        return
+        return False
     old = json.loads(p.read_text(encoding="utf-8"))
     diffs = {k: (old.get(k), meta.get(k)) for k in IDENTITY_KEYS if old.get(k) != meta.get(k)}
     if not diffs:
-        return
+        return True
+    if overwrite and _uncollected(_load_sidecar(run_dir)):
+        ids = ", ".join(b.get("batch_id") or "<pending submit>"
+                        for b in _uncollected(_load_sidecar(run_dir)))
+        raise SystemExit(
+            f"ERROR: {run_dir} has an uncollected batch ({ids}). Collect it first (rerun with\n"
+            "  the ORIGINAL settings) before --overwrite; moving it aside would lose paid results.")
+    if dry_run:
+        lines = "\n".join(f"    {k}: archived={a!r} now={b!r}" for k, (a, b) in diffs.items())
+        if not overwrite:
+            raise SystemExit(f"ERROR: {run_dir} holds a run with different settings:\n{lines}\n"
+                             "  A real run would refuse to append (pass --overwrite or another --out).")
+        print(f"  DRY RUN: --overwrite would move the previous run's files aside:\n{lines}")
+        return False
     if not overwrite:
         lines = "\n".join(f"    {k}: archived={a!r} now={b!r}" for k, (a, b) in diffs.items())
         raise SystemExit(
@@ -204,6 +231,7 @@ def _check_meta(run_dir: Path, meta: dict, overwrite: bool) -> None:
         if f.exists():
             f.rename(f.with_name(f"{name}.{stamp}.bak"))
     print(f"  --overwrite: moved the previous run's files aside (*.{stamp}.bak)")
+    return False
 
 
 def _load_sidecar(run_dir: Path) -> dict:
@@ -249,6 +277,15 @@ def run(cfg: RunConfig, provider: Provider, *, tuple_frame=None) -> dict:
         print(f"  {sum(skipped.values())} origin(s) cannot be prompted on this build: {skipped}")
 
     run_dir = run_dir_for(cfg.out, cfg.prompt_version, provider.model)
+    # Settings check (and --overwrite's move-aside) BEFORE reading the archive:
+    # after a move-aside nothing counts as answered any more.
+    meta_matches = _check_meta(run_dir, meta, cfg.overwrite, dry_run=cfg.dry_run)
+    pending = _uncollected(_load_sidecar(run_dir))
+    if cfg.mode == "sync" and pending and not cfg.dry_run:
+        ids = ", ".join(b.get("batch_id") or "<pending submit>" for b in pending)
+        raise SystemExit(
+            f"ERROR: {run_dir} has an uncollected batch ({ids}). Its origins would be sent\n"
+            "  twice (billed twice). Collect it first: rerun with --mode batch.")
     done = successful(read_archive(run_dir / RESPONSES))
     todo = [o for o in origins if o.custom_id not in done]
     if cfg.limit is not None:
@@ -273,9 +310,11 @@ def run(cfg: RunConfig, provider: Provider, *, tuple_frame=None) -> dict:
               "counted per request before caching); no API call made.")
         return summary
 
+    if todo or pending:
+        provider.check_credentials()        # once, up front: no per-origin error spam
     run_dir.mkdir(parents=True, exist_ok=True)
-    _check_meta(run_dir, meta, cfg.overwrite)
-    (run_dir / RUN_META).write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    if not meta_matches:                    # a matching meta is left as first written
+        (run_dir / RUN_META).write_text(json.dumps(meta, indent=2), encoding="utf-8")
     archive = Archive(run_dir / RESPONSES, meta, cfg.log_prompts)
     by_id = {o.custom_id: o for o in origins}
 
@@ -322,11 +361,17 @@ def _run_sync(provider, system_prompt, todo, archive, concurrency) -> dict:
 
 def _collect(provider, status, batch_id, by_id, archive) -> tuple[int, int]:
     n_ok = n_err = 0
+    # A collect interrupted half-way leaves some of this batch's results in the
+    # archive already; never write (or bill) a (batch, origin) result twice.
+    have = {r["custom_id"] for r in read_archive(archive.path) if r.get("batch_id") == batch_id}
     for c in provider.iter_batch_results(status):
         o = by_id.get(c.custom_id)
         if o is None:
             print(f"    WARN: result for unknown custom_id {c.custom_id!r} skipped")
             continue
+        if c.custom_id in have:
+            continue
+        have.add(c.custom_id)
         archive.write(o, c, batch_id=batch_id)
         if c.text is None:
             n_err += 1
@@ -338,16 +383,34 @@ def _collect(provider, status, batch_id, by_id, archive) -> tuple[int, int]:
 def _run_batch(provider, system_prompt, todo, by_id, archive, run_dir, cfg) -> dict:
     sc = _load_sidecar(run_dir)
     out = {"batches_collected": 0}
-    pending = [b for b in sc["batches"] if not b.get("collected")]
+    pending = _uncollected(sc)
+    stale = [b for b in pending if not b.get("batch_id")]
+    if stale:
+        raise SystemExit(
+            f"ERROR: {run_dir / BATCH_SIDECAR} records a batch submission that never got an id\n"
+            f"  (started {stale[0].get('started_at')}): the process died between sending the batch\n"
+            "  and saving its id, so the provider MAY have accepted it. Check your provider's batch\n"
+            "  console; then delete that entry from batch.json (or add its \"batch_id\") and rerun.")
     if not pending:
         if not todo:
             print("  nothing to submit")
             return out
-        info = provider.submit_batch((o.custom_id, system_prompt, o.user_msg) for o in todo)
-        info.update({"provider": provider.name, "model": provider.model,
-                     "submitted_at": pd.Timestamp.now(tz="UTC").isoformat(),
-                     "collected": False})
-        sc["batches"].append(info)
+        # Persist a marker first: a crash between the provider accepting the
+        # batch and the id being saved is then detectable (see above).
+        marker = {"batch_id": None, "provider": provider.name, "model": provider.model,
+                  "started_at": pd.Timestamp.now(tz="UTC").isoformat(), "collected": False,
+                  "n_requests": len(todo)}
+        sc["batches"].append(marker)
+        _save_sidecar(run_dir, sc)
+        try:
+            info = provider.submit_batch((o.custom_id, system_prompt, o.user_msg) for o in todo)
+        except ProviderError:
+            sc["batches"].remove(marker)        # the provider answered with a refusal:
+            _save_sidecar(run_dir, sc)          # nothing was accepted
+            raise
+        marker.update(info)
+        marker.update({"submitted_at": pd.Timestamp.now(tz="UTC").isoformat()})
+        info = marker
         _save_sidecar(run_dir, sc)
         print(f"  submitted batch {info['batch_id']} ({info['n_requests']:,} requests); "
               f"sidecar {run_dir / BATCH_SIDECAR}")
@@ -363,12 +426,20 @@ def _run_batch(provider, system_prompt, todo, by_id, archive, run_dir, cfg) -> d
         if not provider.batch_done(status):
             print(f"  batch {b['batch_id']} still running; rerun to collect.")
             continue
+        problem = provider.batch_problem(status)
         n_ok, n_err = _collect(provider, status, b["batch_id"], by_id, archive)
         b["collected"] = True
         b["collected_at"] = pd.Timestamp.now(tz="UTC").isoformat()
         b["n_succeeded"], b["n_errored"] = n_ok, n_err
+        if problem:
+            b["problem"] = problem
         _save_sidecar(run_dir, sc)
         out["batches_collected"] += 1
-        print(f"  batch {b['batch_id']}: {n_ok:,} answered, {n_err:,} errored "
-              "(errored origins are resubmitted by the next run)")
+        if problem:
+            out.setdefault("batch_problems", []).append(problem)
+            print(f"  WARNING: batch {b['batch_id']} did not complete normally: {problem}")
+        n_missing = b.get("n_requests", 0) - n_ok - n_err
+        print(f"  batch {b['batch_id']}: {n_ok:,} answered, {n_err:,} errored"
+              + (f", {n_missing:,} with no result" if n_missing > 0 else "")
+              + " (origins without an answer are resubmitted by the next run)")
     return out

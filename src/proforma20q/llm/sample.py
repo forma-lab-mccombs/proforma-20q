@@ -161,7 +161,29 @@ class BuildPaths:
 
 def load_account_map(path) -> dict[int, str]:
     amap = pd.read_csv(path)
-    return {int(i): str(n) for i, n in zip(amap["account_id"], amap["account_name"])}
+    out = {int(i): str(n) for i, n in zip(amap["account_id"], amap["account_name"])}
+    if Path(path).name == "account_id_map.csv":       # the unsuffixed fallback
+        check_unsuffixed_account_map(out, path)
+    return out
+
+
+def check_unsuffixed_account_map(amap: dict[int, str], path) -> None:
+    """An unsuffixed ``account_id_map.csv`` (research layout) can be shared
+    across feature sets -- R14's holds 82 accounts, a superset of pf_full's.
+    Its ids are what the tuple file is keyed by, so it is the right map to
+    use; but every account of the shipped pf_full reference map must be in it,
+    or the map belongs to some other build."""
+    from ..config import REFERENCE_DIR
+    refs = sorted(REFERENCE_DIR.glob("account_id_map__pf_full__*.csv"))
+    if not refs:
+        return
+    want = set(pd.read_csv(refs[0])["account_name"].astype(str))
+    missing = sorted(want - set(amap.values()))
+    if missing:
+        raise ValueError(
+            f"{path}: this unsuffixed account map lacks {len(missing)} pf_full account(s) of the "
+            f"shipped reference map {refs[0].name} (e.g. {missing[:5]}); it does not belong to "
+            "a pf_full build. Point --processed/--tag at the build's own maps.")
 
 
 def load_firm_map(path) -> dict[int, int]:

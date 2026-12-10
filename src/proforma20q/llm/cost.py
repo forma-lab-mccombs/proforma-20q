@@ -12,13 +12,20 @@ to override or extend it::
 
 ``cache_read`` / ``cache_write`` default to 0.1x / 1.25x ``input`` when omitted
 (Anthropic's prompt-caching multipliers; OpenAI caching has no write premium --
-set ``cache_write: 0``). A model id is matched exactly, then by the longest
-table key that prefixes it (so a dated id prices as its alias). An unpriced
-model is reported with its token counts and ``cost = None``, never as $0.
+set ``cache_write: 0``). A model id is matched exactly, or as a table key plus
+a date suffix (``-YYYYMMDD`` / ``-YYYY-MM-DD``), so a dated id prices as its
+alias. Nothing else matches: ``gpt-5.5-pro`` is NOT priced as ``gpt-5.5``, nor
+``claude-opus-5-6`` as ``claude-opus-5``. An unpriced model is reported with
+its token counts and ``cost = None``, never as $0.
+
+Each archive record is priced by how it was made: a record with a
+``batch_id`` at the batch discount, any other at list. Records of one batch
+are counted once per origin even if collected twice.
 """
 from __future__ import annotations
 
 import json
+import re
 from collections import defaultdict
 from pathlib import Path
 
@@ -60,15 +67,17 @@ def load_rates(path=None) -> tuple[dict[str, dict[str, float]], float]:
     return rates, discount
 
 
+_DATE_SUFFIX = re.compile(r"^(.+?)-(\d{8}|\d{4}-\d{2}-\d{2})$")
+
+
 def rate_for(model: str, rates: dict) -> dict | None:
     m = (model or "").lower().split("/")[-1]
-    if m in rates:
-        r = rates[m]
-    else:
-        keys = [k for k in rates if m.startswith(k)]
-        if not keys:
+    if m not in rates:
+        dated = _DATE_SUFFIX.match(m)
+        if not (dated and dated.group(1) in rates):
             return None
-        r = rates[max(keys, key=len)]
+        m = dated.group(1)
+    r = rates[m]
     out = dict(r)
     out.setdefault("cache_read", out["input"] * 0.10)
     out.setdefault("cache_write", out["input"] * 1.25)
@@ -84,29 +93,47 @@ def cost_of(usage: dict, rate: dict, multiplier: float = 1.0) -> float:
     ) / 1_000_000.0
 
 
-def summarize_cost(records: list[dict], model: str, *, batch: bool, rates_path=None,
-                   max_tokens: int | None = None) -> dict:
+def summarize_cost(records: list[dict], model: str, *, batch: bool | None = None,
+                   rates_path=None, max_tokens: int | None = None) -> dict:
     """Aggregate usage over archive records (every billed call, including ones
-    later superseded by a retry) and price it."""
+    later superseded by a retry) and price it. Each record is priced by its own
+    ``batch_id`` (batch discount) or its absence (list); ``batch`` only decides
+    for old records that carry no ``batch_id`` field at all."""
     rates, discount = load_rates(rates_path)
     rate = rate_for(model, rates)
-    mult = discount if batch else 1.0
     tok = defaultdict(int)
+    tok_by = {"batch": defaultdict(int), "list": defaultdict(int)}
     n_calls = 0
     near_cap = 0
+    seen: set = set()
     for rec in records:
         u = rec.get("usage")
         if not u:
             continue
+        bid = rec.get("batch_id")
+        if bid:
+            key = (bid, rec.get("custom_id"))
+            if key in seen:
+                continue                       # the same batch result collected twice
+            seen.add(key)
+        kind = "batch" if (bid or ("batch_id" not in rec and batch)) else "list"
         n_calls += 1
         for k in USAGE_KEYS:
-            tok[k] += int(u.get(k, 0) or 0)
+            v = int(u.get(k, 0) or 0)
+            tok[k] += v
+            tok_by[kind][k] += v
         if max_tokens and (u.get("output_tokens", 0) or 0) >= 0.94 * max_tokens:
             near_cap += 1
-    cost = cost_of(tok, rate, mult) if rate else None
+    cost = None
+    if rate:
+        cost = cost_of(tok_by["batch"], rate, discount) + cost_of(tok_by["list"], rate, 1.0)
+    kinds = [k for k in ("batch", "list") if any(tok_by[k].values())]
+    pricing = kinds[0] if len(kinds) == 1 else ("mixed" if kinds else ("batch" if batch else "list"))
     return {"model": model, "billed_calls": n_calls, "tokens": dict(tok),
-            "rate_per_mtok": rate, "pricing": "batch" if batch else "list",
-            "multiplier": mult, "cost_usd": cost,
+            "tokens_batch": dict(tok_by["batch"]), "tokens_list": dict(tok_by["list"]),
+            "rate_per_mtok": rate, "pricing": pricing, "batch_discount": discount,
+            "multiplier": discount if pricing == "batch" else (1.0 if pricing == "list" else None),
+            "cost_usd": cost,
             "cost_per_call_usd": (cost / n_calls) if (cost is not None and n_calls) else None,
             "near_max_tokens_calls": near_cap,
             "note": None if rate else f"no rate for {model!r}; pass --rates"}

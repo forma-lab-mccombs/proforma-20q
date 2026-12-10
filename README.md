@@ -481,6 +481,8 @@ proforma20q llm run --model claude-opus-5-5 --sample results/llm/llm_sample.csv 
 # 4. Run it. Default is the provider's native batch API (50% price): submits,
 #    polls, collects. Safe to interrupt and rerun: answered origins are skipped
 #    and an in-flight batch is picked up from its sidecar, never resubmitted.
+#    --expect-fingerprint makes it refuse to spend anything if your sample does
+#    not hash to the pinned one (a MISMATCH in step 2 means it will refuse).
 export ANTHROPIC_API_KEY=...                 # or OPENAI_API_KEY for --model gpt-...
 proforma20q llm run --model claude-opus-5-5 --sample results/llm/llm_sample.csv \
     --expect-fingerprint 6959e3be8c6674fa
@@ -495,16 +497,33 @@ Each run lives in `results/llm/<arm>__<model>/`: `responses.jsonl` (append-only
 archive of every call: completion, thinking summary, usage, stop reason, errors),
 `batch.json` (batch ids), `run_meta.json` (provider, model, effort, thinking
 settings, max tokens, the SHA-256 of the loaded system prompt, the sample
-fingerprint, the package version) and, after `score`, the forecast parquet,
-`score_report.json` and per-metric CSVs. A rerun whose settings differ from
-`run_meta.json` refuses to append; `--overwrite` moves the old files aside.
+fingerprint, the build tag, the `anthropic-version` and SDK version, the package
+version) and, after `score`, the forecast parquet, `score_report.json` and
+per-metric CSVs. A rerun whose settings differ from
+`run_meta.json` refuses to append (a `--dry-run` checks this too); `--overwrite`
+moves the old files aside, and refuses while a batch is still uncollected.
+
+**What counts as answered.** An origin is answered, and never re-sent, once the
+model has replied: with text (a reply cut off at `max_tokens` included) or with
+a refusal. Only failed calls (API or transport errors, expired batch requests,
+empty replies) are retried by the next run.
+`score` drops truncated replies that cover fewer than half their horizons, and
+refusals, and lists both under `origins_dropped` in `score_report.json`. `--mode
+sync` refuses to start while a batch is still uncollected, because its origins
+would be billed twice: rerun in batch mode to collect it first.
 
 **Options worth knowing.** `--prompt-version structured` selects the second arm
 (the default, `unstructured`, is the arm in the paper's headline table). `--mode
 sync [--concurrency N]` sends ordinary requests instead of a batch. `--provider`
 is inferred from the model id (`claude*` → Anthropic, `gpt*`/`o*` → OpenAI);
 any other id works with `--provider` set. `--base-url` and `--header 'Name:
-value'` route through a gateway (Portkey and similar); none is required.
+value'` route through a gateway (Portkey and similar); none is required. The
+base URL follows each provider's own convention: for Anthropic give the root
+**without** `/v1` (default `https://api.anthropic.com`); for OpenAI give it
+**with** `/v1` (default `https://api.openai.com/v1`). Through a gateway, batch
+results are fetched through the gateway too. With a gateway header and no
+`ANTHROPIC_API_KEY`, sync calls are plain HTTP carrying only the headers you
+gave. The SDK is not used, so it cannot pick up an ambient credential.
 `--openai-api responses` uses OpenAI's Responses API instead of Chat Completions.
 `--limit N` sends a small pilot first. `proforma20q llm prompts` checks the
 shipped prompts against their pinned digests. Library use: `proforma20q.llm.sample.draw_llm_sample`,
@@ -544,9 +563,12 @@ sent only to the older models that need one (Sonnet 4.5/4.6, Haiku 4.5, Opus
 cached on Anthropic). Most of the bill is output and thinking tokens, which vary
 a lot by model and effort, so pilot with `--limit 25` and read `proforma20q llm
 cost --model …` before the full run. `llm cost` and `llm score` price the
-recorded usage from a small default table of list prices, with the batch discount
-applied in batch mode. A model missing from that table gets no price rather than
-a guess. Pass `--rates my_rates.yaml` for any model or negotiated price:
+recorded usage from a small default table of list prices. Each call is priced by
+how it was made: calls from a batch at the batch discount, sync calls at list. A
+model id matches the table only exactly or with a date suffix (`-20260101`), so
+`gpt-5.5-pro` is not priced as `gpt-5.5`. A model missing from the table gets no
+price rather than a guess. Pass `--rates my_rates.yaml` for any model or
+negotiated price:
 
 ```yaml
 batch_discount: 0.5            # optional

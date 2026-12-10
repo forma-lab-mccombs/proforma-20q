@@ -5,6 +5,7 @@ import math
 
 import pandas as pd
 
+from llm_synth import no_network  # noqa: F401,E402
 from proforma20q.llm.identities import PRIMITIVES, derive_all
 from proforma20q.llm.parse import min_required_horizons, parse_response
 from proforma20q.llm.prompt import PreparedOrigin
