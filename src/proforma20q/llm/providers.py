@@ -307,7 +307,8 @@ def _httpx():
     try:
         import httpx
     except ImportError as e:  # pragma: no cover - exercised only without the extra
-        raise ProviderError("the LLM track needs httpx: pip install 'proforma-20q[llm]'") from e
+        raise ProviderError("the LLM track needs httpx: pip install -e '.[llm]' (run from the "
+                            "repository root)") from e
     return httpx
 
 
@@ -399,16 +400,17 @@ def plausible_header_name(name: str) -> bool:
     return bool(_PLAUSIBLE_HEADER.match(name)) and ("-" in name or len(name) <= 24)
 
 
-def _parse_header_env(header_env) -> dict:
-    """``['Header-Name=ENV_VAR', ...]`` (or a dict) -> ``{header name: env var
-    name}``. Errors name the argument's position and -- only when the argument
-    starts with a well-formed ``Name=`` -- the header name; never anything
-    after the ``=`` nor the argument itself, because the likeliest mistake is
-    to have typed the credential there."""
+def _parse_header_env(header_env) -> tuple[dict, dict]:
+    """``['Header-Name=ENV_VAR', ...]`` (or a dict) -> ``({header name: env var
+    name}, {header name: 1-based argument position})``. Errors name the
+    argument's position and nothing else: never any part of what was typed,
+    because the likeliest mistake is to have typed the credential on either
+    side of the ``=`` -- and a short or hyphenated key passes for a header
+    name."""
     if not header_env:
-        return {}
+        return {}, {}
     items = list(header_env.items()) if isinstance(header_env, dict) else list(header_env)
-    out = {}
+    out, positions = {}, {}
     for i, item in enumerate(items, 1):
         where = f"--header-env argument {i}"
         if isinstance(item, tuple):
@@ -426,10 +428,13 @@ def _parse_header_env(header_env) -> dict:
             raise ValueError(f"{where}: the part before '=' is not a plausible header name "
                              f"{_NOT_ECHOED}. {HEADER_ENV_USAGE}")
         if not _ENV_NAME.match(var):
-            raise ValueError(f"{where} (header {name!r}): the part after '=' is not an environment "
-                             f"variable name {_NOT_ECHOED}. {HEADER_ENV_USAGE}")
+            # Nor the name before the '=': plausible_header_name is a heuristic,
+            # and a short hyphenated key ('pk-AbC123...') passes it.
+            raise ValueError(f"{where}: the part after '=' is not an environment variable name "
+                             f"{_NOT_ECHOED}. {HEADER_ENV_USAGE}")
         out[name] = var
-    return out
+        positions[name] = i
+    return out, positions
 
 
 @dataclass
@@ -453,7 +458,7 @@ class Provider:
 
     def __post_init__(self):
         self.extra_headers = _parse_headers(self.extra_headers)
-        self.header_env = _parse_header_env(self.header_env)
+        self.header_env, positions = _parse_header_env(self.header_env)
         given = {h.lower() for h in self.extra_headers}
         self._env_header_names: set[str] = set()
         # Resolved HERE, before anything is written (dry runs and runs with
@@ -461,17 +466,18 @@ class Provider:
         # name that is really the credential typed in the wrong place never
         # reaches describe(), run_meta.json or an error message.
         for name, var in self.header_env.items():
+            where = f"--header-env argument {positions[name]}"      # position only, never the name
             if name.lower() in given:
-                raise ValueError(f"header {name!r} is given by both --header and --header-env")
+                raise ValueError(f"{where}: that header is given by both --header and --header-env {_NOT_ECHOED}")
             value = os.environ.get(var, "").strip()
             if not value:
                 raise ValueError(
-                    f"--header-env for header {name!r}: the environment variable named after the "
+                    f"{where}: the environment variable named after the "
                     f"'=' is not set (or is empty) {_NOT_ECHOED}. Set it in the environment first; "
                     f"{HEADER_ENV_USAGE}.")
             if len(value) < MIN_SECRET_LEN:
                 raise ValueError(
-                    f"--header-env for header {name!r}: the variable's value is shorter than "
+                    f"{where}: the variable's value is shorter than "
                     f"{MIN_SECRET_LEN} characters -- too short to be a credential, and too short "
                     "to redact safely. Pass a header that is not a secret with --header.")
             self.extra_headers[name] = value
@@ -1075,6 +1081,13 @@ class AnthropicProvider(Provider):
                         for line in iter_sse_lines(r.iter_bytes()):
                             lines.append(line)
                     except httpx.HTTPError as e:
+                        if _stop_reason_received(lines):
+                            # The answer was complete: the final message_delta
+                            # carried its stop_reason and only the closing
+                            # message_stop was lost. Finish from the lines
+                            # received, as when the stream ends cleanly -- a
+                            # paid-for, complete answer is recorded, not re-sent.
+                            return self._finish_stream(custom_id, lines, attempt + 1)
                         # The stream broke: keep the part that did arrive.
                         raw_id = self._keep_raw(custom_id, None, http_status=200, outcome="failed",
                                                 via="http-sse", attempt=attempt + 1, sse=lines,
@@ -1617,6 +1630,23 @@ def accumulate_sse(lines) -> dict:
     if not finished:
         msg["_incomplete_stream"] = True
     return msg
+
+
+def _stop_reason_received(lines) -> bool:
+    """Whether a ``message_delta`` carrying a ``stop_reason`` had arrived on a
+    stream: the message is complete (``accumulate_sse`` takes it as finished,
+    with or without the closing ``message_stop``)."""
+    for x in lines:
+        if isinstance(x, str) and x.startswith("data:") and '"message_delta"' in x:
+            try:
+                ev = json.loads(x[5:])
+            except ValueError:
+                continue
+            delta = ev.get("delta") if isinstance(ev, dict) else None
+            if (isinstance(ev, dict) and ev.get("type") == "message_delta"
+                    and isinstance(delta, dict) and delta.get("stop_reason") is not None):
+                return True
+    return False
 
 
 def _content_started(lines) -> bool:

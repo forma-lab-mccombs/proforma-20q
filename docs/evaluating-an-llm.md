@@ -48,41 +48,148 @@ proforma20q llm score --model claude-opus-5-5 --sample results/llm/llm_sample.cs
     --against baselines
 ```
 
-Each run lives in `results/llm/<arm>__<model>/`: `responses.jsonl` (append-only
-archive of every call: completion, thinking summary, usage, stop reason, errors),
-`batch.json` (batch ids), `run_meta.json` (provider, model, effort, thinking
-settings, max tokens, the SHA-256 of the loaded system prompt, the sample
-fingerprint, the build tag, the `anthropic-version` and SDK version, the package
-version) and, after `score`, the forecast parquet, `score_report.json` and
-per-metric CSVs. A rerun whose settings differ from
-`run_meta.json` refuses to append (a `--dry-run` checks this too); `--overwrite`
-moves the old files aside, and refuses while a batch is still uncollected.
+**What a run directory holds.** Each run lives in `results/llm/<arm>__<model>/`.
+Everything a provider returns is written to disk, verbatim, before anything is read
+from it:
+
+| file | what it is |
+|---|---|
+| `responses.jsonl` | Append-only archive of every call: the fields *extracted* from the reply (completion, thinking summary, usage, stop reason, error), the prompt (unless `--no-log-prompts`) and a `raw_id` pointing at the reply itself. `score` and `cost` read this. |
+| `raw_responses.jsonl` | Every provider response body as received, one record per response, written **before** it is parsed: sync bodies (an Anthropic stream with the event stream it was built from), each batch result line, and the batch create and final-status bodies. |
+| `batch_output__<id>.jsonl`, `batch_errors__<id>.jsonl` | A finished batch's result file (OpenAI's error file too), byte for byte, fsynced and renamed into place **before** a line of it is parsed. A rerun parses the saved file and does not download it again. A second download of an incomplete batch goes to a new file (`….redownload1.jsonl`); the first is kept. |
+| `batch.json` | The batches submitted: id, route, request count, the saved files, the provider's final status, whether each was collected. Replaced atomically. |
+| `run_meta.json` | The settings that define the run: provider, model, effort, thinking settings, max tokens, the SHA-256 of the loaded system prompt, the sample fingerprint, the build tag, the `anthropic-version` and SDK version, the package version, and the *names* of any gateway headers (`--header-env` records the variable name, never a value). |
+| `run.lock` | Held while an `llm run` or `llm reparse` works in the directory, so two processes cannot submit the same origins twice. Removed when the run ends. |
+
+and, after `score`, the forecast parquet, `score_report.json` and per-metric CSVs.
+A rerun whose settings differ from `run_meta.json` refuses to append (a `--dry-run`
+checks this too); `--overwrite` moves every one of these files aside to
+`<name>.<stamp>.bak` (nothing is deleted) and refuses while a batch is still
+uncollected.
+
+**A reply that was paid for is never sent again because it failed to parse.** An
+unexpected response shape is kept in `raw_responses.jsonl`, flagged
+(`answered but unparsed`) and listed at the end of the run. `proforma20q llm reparse`
+re-reads those payloads with the current parser, with no API call, no key and no
+build (below).
 
 **What counts as answered.** An origin is answered, and never re-sent, once the
-model has replied: with text (a reply cut off at `max_tokens` included) or with
-a refusal. Only failed calls (API or transport errors, expired batch requests,
-empty replies) are retried by the next run.
-`score` drops truncated replies that cover fewer than half their horizons, and
-refusals, and lists both under `origins_dropped` in `score_report.json`. `--mode
-sync` refuses to start while a batch is still uncollected, because its origins
-would be billed twice: rerun in batch mode to collect it first.
+provider has replied: with text (a reply cut off at `max_tokens` included), with a
+refusal, with a reply the parser could not read (kept verbatim), or with a
+well-formed reply that holds no answer text (for example the whole output budget
+went to reasoning). Only failed calls (API or transport errors, errored, expired
+or canceled batch requests, a stream that never completed) are retried by the next
+run. A reply with no answer text was billed, so it is not re-sent unless you pass
+`--retry-empty`.
+`score` drops truncated replies that cover fewer than half their horizons, refusals,
+unparsed replies and replies with no answer text, and lists them under
+`origins_dropped` in `score_report.json` (below). `--mode sync` refuses to start
+while a batch is still uncollected, because its origins would be billed twice:
+rerun in batch mode to collect it first.
 
 **Options worth knowing.** `--prompt-version structured` selects the second arm
 (the default, `unstructured`, is the arm in the paper's headline table). `--mode
 sync [--concurrency N]` sends ordinary requests instead of a batch. `--provider`
 is inferred from the model id (`claude*` → Anthropic, `gpt*`/`o*` → OpenAI);
-any other id works with `--provider` set. `--base-url` and `--header 'Name:
-value'` route through a gateway (Portkey and similar); none is required. The
+any other id works with `--provider` set. `--base-url` with `--header-env` /
+`--header` routes through a gateway (Portkey and similar); none is required (see
+**Credentials and gateways**, below). The
 base URL follows each provider's own convention: for Anthropic give the root
 **without** `/v1` (default `https://api.anthropic.com`); for OpenAI give it
 **with** `/v1` (default `https://api.openai.com/v1`). Through a gateway, batch
-results are fetched through the gateway too. With a gateway header and no
-`ANTHROPIC_API_KEY`, sync calls are plain HTTP carrying only the headers you
-gave. The SDK is not used, so it cannot pick up an ambient credential.
+results are fetched through the gateway too. Anthropic sync calls are streamed
+over plain HTTP carrying only the headers you gave. The SDK is not used to send,
+so it cannot pick up an ambient credential.
 `--openai-api responses` uses OpenAI's Responses API instead of Chat Completions.
 `--limit N` sends a small pilot first. `proforma20q llm prompts` checks the
 shipped prompts against their pinned digests. Library use: `proforma20q.llm.sample.draw_llm_sample`,
 `proforma20q.llm.run.run`, `proforma20q.llm.score.build_forecast`.
+
+**Credentials and gateways.** A gateway credential is passed with `--header-env
+"Name=ENV_VAR"` (repeatable): the header's value is read from the environment
+variable `ENV_VAR`, so it never appears on the command line, where any process
+listing on the machine shows it. `--header 'Name: value'` is for values that are
+not secret.
+
+```bash
+export PORTKEY_API_KEY=...                   # the gateway key, in the environment only
+proforma20q llm run --model claude-opus-5-5 --sample results/llm/llm_sample.csv \
+    --base-url https://api.portkey.ai \
+    --header-env "x-portkey-api-key=PORTKEY_API_KEY" \
+    --header "x-portkey-provider: <provider-slug>"
+```
+
+Every `--header-env` variable is read before anything is written, a dry run and
+`--limit 0` included: an unset or empty variable, a value shorter than 8
+characters, or the same header also given with `--header`, refuses the run (exit
+2). Every `--header-env` error names only the argument's position and never any
+part of what was typed, because the likeliest mistake is the key itself on either
+side of the `=`. The values are scrubbed from everything written to disk: the API
+key, every `--header-env` value, the value of every `--header` except a few that
+are never secret (`x-portkey-provider`, `content-type`, `accept`,
+`anthropic-version`, `anthropic-beta`), URL userinfo and the values of
+credential-named query parameters. This covers both archives, `run_meta.json`
+(which records the variable *name*), `batch.json`, the dry-run request, the saved
+batch files, error messages and the log.
+
+**Batch mode.**
+- `--no-wait` submits and exits. A rerun with `--no-wait` makes one status check per
+  pending batch, collects what has ended, and prints the status of the rest
+  (exit 0). Without it, a rerun polls every `--poll-secs`; a poll or download that
+  keeps failing (network error, 429, 5xx) is retried at most 15 times, then the run
+  stops naming the batch and the same command resumes.
+- `--max-batch-requests N` splits the submission into batches of at most `N`
+  requests (default: one batch). Use it for a large submission through a gateway,
+  which may refuse or time out on one very large request. Each batch is recorded
+  in `batch.json` before the next is sent.
+- `--batch-route auto|native|portkey` (Anthropic only). `auto` (default) creates
+  and polls the batch on Anthropic's native routes; with `--base-url`, results are
+  read from the native route and, when that fails, from the gateway's
+  (`/v1/batches/{id}/output`). The run prints that the results were served by the
+  fallback route, and `batch.json` records every route tried and its HTTP status.
+  `native` uses Anthropic's routes only, also through a gateway; `portkey` uses the
+  gateway's own batch API for everything.
+- A batch is created once. Rerunning after every batch is collected submits the
+  origins that are still unanswered (failed, expired, released) as a new batch, and
+  the run announces it first: "this run directory already has N collected
+  batch(es) … about to submit K NEW request(s) (billed)".
+
+**Sync mode.** A stream that is interrupted, or ends without `message_stop` and
+without a final `stop_reason`, is recorded as a failed call, the partial stream is
+kept in `raw_responses.jsonl`, and the run lists it at the end. The origin is
+**not** retried within the run (output that had begun was billed) and is sent
+again by the next run. A break before any output is retried at once. A connection
+that drops after the final `message_delta` has delivered its `stop_reason`, only
+the closing `message_stop` lost, still counts as a complete answer.
+
+**When a run stops on purpose.** These states are never cleared automatically,
+because each could be billed twice. The message names the state; each flag
+continues the run and says what it risks.
+
+| State | What the message means | Flag that continues | Cost of choosing it wrongly |
+|---|---|---|---|
+| A batch submission that never got an id (`… records a batch submission that never got an id`) | The create request was sent but no id was saved (a 5xx, timeout, dropped connection, or a 200 without an id). The provider may have accepted, and will bill, it. Look in its batch list for one created about then with that many requests. | `--adopt-batch ID`, if it is there. It is checked first: the batch exists, holds the same number of requests, is not recorded in another run directory under the same `--out`, and (where the status gives a time) was created between 15 minutes before and 24 hours after the submission started (the early margin allows for clock differences). What was compared is printed. | A wrong id makes the run collect another batch's answers as this run's. |
+| | | `--clear-unsubmitted-batch`, if it is certainly not there. | If it did exist, its origins are submitted again and billed twice. |
+| A batch with no results, or reported failed (`… could not be fully accounted for`) | The download holds no result for any request, the provider reports failed, expired or canceled and returned none, or some lines cannot be matched to an origin while origins lack a result. The batch stays uncollected and nothing is resubmitted: a status alone does not prove nothing was processed. | `--resubmit-failed-batch ID` (repeatable), after checking the batch in the provider's or gateway's console. | The origins without an answer are submitted and billed again, although the provider may have answered them. |
+| An incomplete download (`… the download is INCOMPLETE`) | The saved output has fewer result lines than the batch has requests, or than its status reports processed. The next run downloads once more to a new file; if it is still short the run stops. | `--resubmit-failed-batch ID`, to give up on the missing origins. | As above. |
+| An adopted id that is not found (`… adopted with --adopt-batch, is not known to the provider`) | The provider answers 404 for the id given. Nothing was resubmitted. | `--adopt-batch` with the right id, or `--clear-unsubmitted-batch`. | As for those two flags. |
+| A held lock (`… is in use: … run.lock is held by …`) | Another `llm run` or `llm reparse` is working in the directory, or one was killed and left its lock. The lock's contents are printed. | `--break-lock`, only when that process is no longer running. | Two live processes could submit and bill the same origins twice. |
+| Replies with no answer text (`… ANSWERED with no answer text`) | The run completes. These origins were answered (for example `max_tokens` spent on reasoning), paid for, and are listed with their stop reasons. | `--retry-empty` | They are sent again and billed again, and may spend the budget on reasoning again. |
+
+**`llm reparse` and `llm score`.** `proforma20q llm reparse --run-dir DIR` re-reads
+`raw_responses.jsonl` with the current parser, after a parser fix. It makes no API
+call and needs no key or build, and only appends to `responses.jsonl`: a reply in
+which text or a refusal is now found supersedes its record, a reply now recognized
+as empty is released for the next run to send, and a reply still unreadable is left
+alone (exit 1 while any remains). `--resend-unparsed` releases those, after a human
+has looked at them; `--all` re-extracts every record that has a raw payload and
+appends where the extracted fields changed (never replacing text with none).
+`llm score` lists what it dropped under `origins_dropped` in `score_report.json`:
+`unanswered`, `refusal`, `answered_unparsed` (run `reparse`),
+`answered_no_text` (the reply held no answer text) and the truncated-reply reasons. It
+refuses (exit 2, nothing scored) when two forecasts share one name, the file name
+without `__predictions.parquet`: a `--compare` file named like a baseline or like
+another `--compare` file would otherwise silently replace it.
 
 **What the pipeline does.** The sample is the paper's var-block design: 133
 firms whose scale account is present at the origin, contiguous blocks of 4–20
@@ -133,6 +240,16 @@ models:
   my-new-model: {input: 3.0, output: 15.0, cache_read: 0.3}   # USD per million tokens
 ```
 
+The built-in rates (`DEFAULT_RATES` in `src/proforma20q/llm/cost.py`) are list
+prices at the time of writing and will go stale. An omitted `cache_read` is 0.1x
+`input`. An omitted `cache_write` is 1.25x `input` for an Anthropic model and
+`input` itself for an OpenAI model (`gpt-*`, `o*`); a value you give is honoured,
+so do not write `cache_write: 0` for an OpenAI model, which would make its
+cache-write tokens free. Both `llm cost` and `llm score` print cache-write tokens
+on the usage line, and reasoning tokens where the provider reports them (OpenAI;
+they are part of the output tokens and not priced separately). They also warn
+about answered calls that recorded no usage, whose cost is not in the total.
+
 ## Entering the LLM track
 
 **New entries** are produced with `proforma20q llm` on the
@@ -164,6 +281,10 @@ Hugging Face artifact. They are not part of this package yet.
 
 > **Keep LLM-track files out of git.** The sample CSVs list firm identifiers
 > and origins from your build. The dry-run request, `responses.jsonl` (which
-> logs every prompt unless you pass `--no-log-prompts`) and the forecast parquet
-> contain Compustat-derived values. They are written under `results/`, which is
-> git-ignored. Do not move them into the tree or attach them to a PR.
+> logs every prompt unless you pass `--no-log-prompts`), `raw_responses.jsonl`,
+> the saved `batch_output__*` / `batch_errors__*` files (firm ids in every
+> `custom_id`, the model's forecasts) and the forecast parquet contain
+> Compustat-derived values. They are written under `results/`, which is
+> git-ignored; `.gitignore` also covers them, `*.jsonl.part`, the `*.bak` copies
+> `--overwrite` leaves and `run.lock`, in case `--out` points inside the clone.
+> Do not move them into the tree or attach them to a PR.

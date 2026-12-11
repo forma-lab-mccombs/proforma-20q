@@ -479,8 +479,10 @@ def _run_in_dir(cfg, provider, run_dir, meta, sample, fp, system_prompt, origins
     if cfg.mode == "batch" and pending and not cfg.dry_run:
         # Nothing new is submitted while a batch is uncollected: these origins
         # are awaited from those batches (or sent by a later run), not sent now.
+        # The requests sitting in those batches -- not `todo`, which --limit may cut.
+        n_in_batches = sum(b.get("n_requests") or 0 for b in pending)
         print(f"  {len(origins):,} prompts; {len(done):,} already answered in {run_dir}; "
-              f"{len(todo):,} without an answer yet, pending in {len(pending)} uncollected "
+              f"{n_in_batches:,} without an answer yet, pending in {len(pending)} uncollected "
               "batch(es) -- nothing new is sent until they are collected")
     else:
         print(f"  {len(origins):,} prompts; {len(done):,} already answered in {run_dir}; "
@@ -821,7 +823,7 @@ def _resolve_stale(sc: dict, run_dir: Path, provider, cfg, scrub) -> None:
                              f"in {run_dir / BATCH_SIDECAR} (for this or another submission); "
                              "not adopted.")
         s = stale[0]
-        _verify_adoption(provider, s, cfg.adopt_batch, scrub)
+        _verify_adoption(provider, s, cfg.adopt_batch, scrub, run_dir)
         if s.get("adopted_not_found"):
             s.setdefault("previous_adopted_ids", []).append(s["batch_id"])
             s.pop("adopted_not_found", None)
@@ -841,10 +843,70 @@ def _resolve_stale(sc: dict, run_dir: Path, provider, cfg, scrub) -> None:
         raise SystemExit(_stale_message(run_dir, stale, provider))
 
 
-def _verify_adoption(provider, s: dict, bid: str, scrub) -> None:
-    """Read the batch's status once and refuse to adopt it unless it exists and
-    holds as many requests as the submission (and, where its status says, the
-    same endpoint / model). Prints what was compared."""
+ADOPT_MAX_AGE_AFTER_MARKER = pd.Timedelta(hours=24)
+# The marker's time is the local clock's, the batch's the provider's: a clock that runs
+# ahead must not make the right batch look older than its own submission.
+ADOPT_CLOCK_SKEW_TOLERANCE = pd.Timedelta(minutes=15)
+
+
+def _sibling_owner(run_dir: Path, bid: str) -> tuple[str | None, int]:
+    """``(name of a sibling run directory whose batch.json holds ``bid``, number
+    of sibling batch.json files read)``. The siblings are the other run
+    directories under the same ``--out`` root: a batch id there belongs to
+    another run, whatever its request count."""
+    run_dir = Path(run_dir)
+    n_read = 0
+    root = run_dir.parent
+    for d in sorted(root.iterdir()) if root.is_dir() else []:
+        p = d / BATCH_SIDECAR
+        if d == run_dir or not p.is_file():
+            continue
+        try:
+            batches = json.loads(p.read_text(encoding="utf-8")).get("batches", [])
+        except (OSError, ValueError, AttributeError):
+            continue
+        n_read += 1
+        for b in batches if isinstance(batches, list) else []:
+            if isinstance(b, dict) and bid in [b.get("batch_id"), *b.get("previous_adopted_ids", [])]:
+                return d.name, n_read
+    return None, n_read
+
+
+def _created_at(status: dict):
+    """The batch's creation time (UTC Timestamp) when its status exposes one:
+    an ISO string (Anthropic) or Unix seconds (OpenAI, gateways); else None."""
+    v = status.get("created_at") if isinstance(status, dict) else None
+    try:
+        if isinstance(v, bool) or v is None:
+            return None
+        if isinstance(v, (int, float)):
+            return pd.Timestamp(v, unit="s", tz="UTC")
+        t = pd.Timestamp(str(v))
+        return t.tz_localize("UTC") if t.tzinfo is None else t.tz_convert("UTC")
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _verify_adoption(provider, s: dict, bid: str, scrub, run_dir=None) -> None:
+    """Refuse to adopt a batch unless it plausibly is this submission's. Checked
+    without network first: its id must not be in the ``batch.json`` of any
+    sibling run directory under the same ``--out`` root. Then its status is read
+    once: it must exist, hold as many requests as the submission (and, where the
+    status says, the same endpoint / model), and -- where the status exposes a
+    creation time -- have been created after this submission's marker was
+    written (``started_at``) and not more than 24 hours after it. Prints what was
+    compared."""
+    refusal = ("\n  Not adopted; batch.json is unchanged. Pass the id of the batch made by that "
+               "submission.")
+    compared, sibling_note = [], None
+    if run_dir is not None:
+        owner, n_sib = _sibling_owner(run_dir, bid)
+        if owner:
+            raise SystemExit(f"ERROR: --adopt-batch {bid}: that id is recorded in the batch.json of "
+                             f"another run directory under the same --out root ({owner}), so it "
+                             "belongs to that run." + refusal)
+        sibling_note = (f"not in the batch.json of {n_sib} other run director"
+                        + ("y" if n_sib == 1 else "ies") + " under the same --out")
     try:
         st = provider.fetch_batch_status(bid)
     except ProviderError as e:
@@ -854,19 +916,36 @@ def _verify_adoption(provider, s: dict, bid: str, scrub) -> None:
     total = provider.batch_total_count(st)
     want = s.get("n_requests")
     ok = total is not None and total == want
-    compared = [f"requests: the batch has {total if total is not None else 'an unknown number'}, "
-                f"the submission had {want}"]
+    compared.append(f"requests: the batch has {total if total is not None else 'an unknown number'}, "
+                    f"the submission had {want}")
     for key, mine in (("endpoint", getattr(provider, "endpoint", None)),
                       ("model", provider.model)):
         theirs = st.get(key)
         if theirs and mine:
             compared.append(f"{key}: {theirs!r} vs {mine!r}")
             ok = ok and theirs == mine
+    if sibling_note:
+        compared.append(sibling_note)
+    created = _created_at(st)
+    try:
+        started = pd.Timestamp(s["started_at"]) if s.get("started_at") else None
+    except (ValueError, TypeError):
+        started = None
+    if created is None or started is None:
+        compared.append("created: the status gives no creation time, not compared")
+    else:
+        if started.tzinfo is None:
+            started = started.tz_localize("UTC")
+        within = (started - ADOPT_CLOCK_SKEW_TOLERANCE <= created
+                  <= started + ADOPT_MAX_AGE_AFTER_MARKER)
+        compared.append(f"created {created.isoformat()}, the submission started "
+                        f"{started.isoformat()} (must be between 15 minutes before and 24 hours "
+                        "after it started)")
+        ok = ok and within
     print(f"  --adopt-batch {bid}: compared " + "; ".join(compared))
     if not ok:
         raise SystemExit(f"ERROR: --adopt-batch {bid} does not match the submission recorded in "
-                         "batch.json (" + "; ".join(compared) + ").\n  Not adopted; batch.json is "
-                         "unchanged. Pass the id of the batch made by that submission.")
+                         "batch.json (" + "; ".join(compared) + ")." + refusal)
 
 
 def _submit(provider, system_prompt, chunk, sc, run_dir, scrub, part: str | None) -> dict:

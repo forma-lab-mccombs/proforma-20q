@@ -181,6 +181,15 @@ requests and LLM forecast parquets. They default to `results/llm/`; keep them
 there or in scratch. `proforma20q llm run` without `--dry-run` spends the
 user's API credit: run it only when asked to.
 
+`llm run` also keeps raw archives in the run directory (`raw_responses.jsonl`,
+`batch_output__*` / `batch_errors__*`: Compustat-derived like `responses.jsonl`)
+and a `run.lock`. When it stops on purpose (a submission without an id, a batch
+with no or incomplete results, an adopted id not found, a held lock), report the
+message to a human rather than clearing it: never pass `--adopt-batch`,
+`--clear-unsubmitted-batch`, `--resubmit-failed-batch`, `--break-lock`,
+`--retry-empty` or `--overwrite` unattended, each can bill the same origins again
+(see [docs/evaluating-an-llm.md](docs/evaluating-an-llm.md)).
+
 ## 7. Scratch work goes outside the repository
 
 Write intermediate panels, logs, and experiments outside the clone. Do not add
