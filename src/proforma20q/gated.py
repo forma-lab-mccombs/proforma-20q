@@ -227,6 +227,18 @@ def _status_of(exc: BaseException | None):
     return getattr(getattr(exc, "response", None), "status_code", None)
 
 
+def _is_revision_not_found(exc: BaseException) -> bool:
+    """``RevisionNotFoundError`` (an ``HfHubHTTPError``), whatever its response."""
+    try:
+        from huggingface_hub.errors import RevisionNotFoundError
+    except ImportError:  # pragma: no cover - older huggingface_hub layout
+        try:
+            from huggingface_hub.utils import RevisionNotFoundError  # type: ignore[no-redef]
+        except ImportError:
+            return False
+    return isinstance(exc, RevisionNotFoundError)
+
+
 def _http_refused(action: str, status: int, cause: BaseException | None, *,
                   repo_id: str, repo_type: str, prefix: str | None = None) -> HubHTTPError:
     """The message for an HTTP status the Hub actually answered that is not
@@ -408,6 +420,13 @@ def hf_download(repo_id: str, filename: str, *, repo_type: str = "dataset",
         if status in (401, 403):
             raise _access_hint(repo_id, repo_type,
                                f"HTTP {status}: not authenticated or not authorized") from e
+        if status == 404 or _is_revision_not_found(e):
+            # A bare 404 (or a missing revision) the Hub answered is "absent",
+            # not the generic answered-status branch ("not a missing file").
+            raise GatedArtifactError(
+                f"{repo_id} does not contain {filename!r}. The repository layout may "
+                f"have changed; see {repo_url(repo_id, repo_type)}"
+            ) from e
         if isinstance(status, int) and status >= 500:
             raise _unreachable(action, e, repo_id=repo_id, repo_type=repo_type) from e
         if isinstance(status, int):
@@ -466,6 +485,12 @@ def list_repo_files(repo_id: str, *, repo_type: str = "dataset",
         if status in (401, 403):
             raise _access_hint(repo_id, repo_type,
                                f"HTTP {status}: not authenticated or not authorized") from e
+        if status == 404 or _is_revision_not_found(e):
+            raise GatedArtifactError(
+                f"{repo_id} does not contain the requested files (revision "
+                f"{revision!r}). The repository layout may have changed; see "
+                f"{repo_url(repo_id, repo_type)}"
+            ) from e
         if isinstance(status, int) and status >= 500:
             raise _unreachable(action, e, repo_id=repo_id, repo_type=repo_type,
                                prefix=f"Failed to list {repo_id}") from e

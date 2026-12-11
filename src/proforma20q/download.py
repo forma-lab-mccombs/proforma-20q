@@ -13,7 +13,7 @@ removed ~15% of the pull for reasons unrelated to Compustat data quality, and
 nothing downstream read the CRSP columns.
 
 NOTHING here is distributed with the benchmark: WRDS/Compustat credentials and
-license are the user's responsibility (see README). The ``wrds`` client is an
+license are the user's responsibility (see docs/data-and-licensing.md). The ``wrds`` client is an
 optional dependency, imported lazily so the package installs without it.
 
 Vintage caveat: Compustat is revised. A fresh pull today will not be
