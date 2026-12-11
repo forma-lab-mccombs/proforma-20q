@@ -20,14 +20,16 @@ data, train, submit.
 > WRDS / Compustat credentials and license are entirely the user's
 > responsibility.
 
-> **This is the R14 (ICAIF '26 camera-ready) release.** It supersedes R13, the
-> submission-round build. R14 changes the task definition in two places, so
-> **R13 and R14 numbers are not comparable**: the sample is no longer trimmed
+> **This is the ICAIF '26 camera-ready release.** It is built on the
+> camera-ready build (dataset tag `r14_node_optionD_indfe_val8`) and supersedes
+> the paper-submission build, the one the paper was reviewed on. The camera-ready
+> build changes the task definition in two places, so **paper-submission-round and
+> camera-ready numbers are not comparable**: the sample is no longer trimmed
 > to CRSP link windows (see [No CRSP link filter](#no-crsp-link-filter)), and
-> the asinh constant `k` now targets total kurtosis 3 (R13 effectively
-> targeted 6). Every pin, artifact and leaderboard number here is R14. The R13
-> release stays available at the `r13` tag of this repository and of the
-> Hugging Face repositories.
+> the asinh constant `k` now targets total kurtosis 3 (the paper-submission build
+> effectively targeted 6). Every pin, artifact and leaderboard number here is
+> from the camera-ready build. The paper-submission release stays available at the
+> `r13` tag of this repository and of the Hugging Face repositories.
 
 ---
 
@@ -88,8 +90,8 @@ access below.
 | Compustat Fundamentals Quarterly (`comp.fundq`) | the 78 statement items | **yes** |
 | Compustat `comp.co_industry` | SIC/NAICS → FF48 industry dummies, and the financial-sector exclusion | **yes** |
 
-No CRSP entitlement is needed. Up to R13 the build also merged the CRSP-Compustat
-link table; R14 removed that step (see [No CRSP link filter](#no-crsp-link-filter)).
+No CRSP entitlement is needed. Builds before the camera-ready one also merged the
+CRSP-Compustat link table; the camera-ready build removed that step (see [No CRSP link filter](#no-crsp-link-filter)).
 
 ### Step 0 — authenticate to WRDS
 
@@ -181,7 +183,7 @@ proforma20q build --raw data/raw/compustat_fundq.parquet
 ```
 
 The build refuses a panel that carries CRSP link columns (`permno`, `permco`,
-…). That is the pre-R14 `compustat_with_permno.parquet`, which is trimmed to link
+…). That is the pre-camera-ready `compustat_with_permno.parquet`, which is trimmed to link
 windows and so is a different universe. Re-download it, or drop the trim
 yourself before building.
 
@@ -216,7 +218,7 @@ space**, i.e. the ground truth you are scored against. It is not a tuning knob:
 
 | value | meaning |
 |---|---|
-| `canonical` **(default)** | pin the published R14 statistics (fetched from the gated model repository and md5-verified; see [Code and data are licensed separately](#code-and-data-are-licensed-separately)). Your targets are the leaderboard's targets. |
+| `canonical` **(default)** | pin the published camera-ready statistics (fetched from the gated model repository and md5-verified; see [Code and data are licensed separately](#code-and-data-are-licensed-separately)). Your targets are the leaderboard's targets. |
 | `estimate` | re-estimate `mu`/`sigma`/`k` from *your* panel's train split. A different ground truth — scores are **not comparable** to anything published. |
 | *a path* | pin an explicit `regularization_stats__*.parquet`. |
 
@@ -231,9 +233,9 @@ default is pinned and the build prints which space it used.
 
 ### No CRSP link filter
 
-Up to R13, `download` merged the CRSP-Compustat link table
+Before the camera-ready build, `download` merged the CRSP-Compustat link table
 (`crsp.ccmxpf_lnkhist`, `LU/LC`, `P/C`) and trimmed every *linked* firm to its
-link windows, keeping unlinked firms in full. **R14 drops that step.** The
+link windows, keeping unlinked firms in full. **The camera-ready build drops that step.** The
 universe is `comp.fundq` plus `comp.co_industry` and nothing else, and the raw
 panel is written as `compustat_fundq.parquet`.
 
@@ -243,9 +245,9 @@ post-delisting quarters of linked firms, and nothing downstream read the CRSP
 columns. On the canonical (Sep-2025) vintage it removed **292,812 of 2,001,259
 raw rows (14.6%)** and 144 gvkeys entirely, and it duplicated multiply-linked
 rows. Dropping it grows the processed panel from 1,173,598 to
-**1,341,851 firm-quarters** (×1.14). R14 is a superset of R13: every R13
-tuple reappears with the identical raw value, except 2 firm-quarters at
-fiscal-year-end changes that the trim had cut. The R13 numbers in the paper's submission round were
+**1,341,851 firm-quarters** (×1.14). The camera-ready build is a superset of the paper-submission build: every
+paper-submission-build tuple reappears with the identical raw value, except 2 firm-quarters at
+fiscal-year-end changes that the trim had cut. The numbers in the paper's paper-submission round were
 therefore scored on a different universe, and they are not comparable to
 anything here.
 
@@ -353,15 +355,15 @@ They anchor the leaderboard and let you verify your pipeline.
 
 | baseline     | what it is | cost at canonical scale |
 |--------------|------------|-------------------------|
-| `naive`      | **seasonal random walk** — forecast for horizon *h* is the newest lagged level a whole number of years before the forecast quarter (`level_{(4−h mod 4) mod 4}`: h=1 ← `level_3`, h=2 ← `level_2`, h=3 ← `level_1`, h=4 ← `level_0`, repeating). Same-fiscal-quarter alignment; the paper's baseline anchor. Every model worth shipping beats it. | measured on the canonical R14 build (64 GB workstation): naive+fade together **11.3 min / 10.4 GB peak**, writing two full-coverage 617M-row forecasts (~3.2 GB each) |
+| `naive`      | **seasonal random walk** — forecast for horizon *h* is the newest lagged level a whole number of years before the forecast quarter (`level_{(4−h mod 4) mod 4}`: h=1 ← `level_3`, h=2 ← `level_2`, h=3 ← `level_1`, h=4 ← `level_0`, repeating). Same-fiscal-quarter alignment; the paper's baseline anchor. Every model worth shipping beats it. | measured on the canonical camera-ready build (64 GB workstation): naive+fade together **11.3 min / 10.4 GB peak**, writing two full-coverage 617M-row forecasts (~3.2 GB each) |
 | `fade`       | AR(1) / fade-to-mean — one `(ρ_{i,h}, b_{i,h})` per **(item, horizon)** pair (1,560 closed-form OLS fits on train+val), so each item fades toward its mean at its own speed. | ″ |
-| `elasticnet` | per-horizon `(alpha, l1_ratio)` cross-validated on `niq` over 2002–2009 and reused across all 78 targets; refits on train+val. | **hours.** Measured one refit at R13 train size (578,831 × 985; R14's is ~15% larger): 5.3 s at h=1, 1.8 s at h=20 → ~1–2 h for the 1,560 refits, plus ~1 h for the 840-fit CV grid (42 combos × 20 horizons) |
-| `linear`     | plain OLS per (target, horizon). | **the most expensive of the four, not the cheapest.** Measured one fit at R13 train size: 32.5 s at h=1, 15.2 s at h=20 → **7–14 h** for 1,560 fits. OLS solves by SVD; coordinate descent with an L1 penalty is ~6× faster here |
+| `elasticnet` | per-horizon `(alpha, l1_ratio)` cross-validated on `niq` over 2002–2009 and reused across all 78 targets; refits on train+val. | **hours.** Measured one refit at paper-submission-build train size (578,831 × 985; the camera-ready build's is ~15% larger): 5.3 s at h=1, 1.8 s at h=20 → ~1–2 h for the 1,560 refits, plus ~1 h for the 840-fit CV grid (42 combos × 20 horizons) |
+| `linear`     | plain OLS per (target, horizon). | **the most expensive of the four, not the cheapest.** Measured one fit at paper-submission-build train size: 32.5 s at h=1, 15.2 s at h=20 → **7–14 h** for 1,560 fits. OLS solves by SVD; coordinate descent with an L1 penalty is ~6× faster here |
 
-Both linear-family baselines peaked at ~10 GB RSS in that (R13, fewer-core)
+Both linear-family baselines peaked at ~10 GB RSS in that (paper-submission-build, fewer-core)
 measurement. **ElasticNet's memory scales with your core count.** Its CV grid
-runs with `n_jobs=-1`, and each worker holds its own ~2.4 GB copy of the R14
-fold. On a 32-thread, 64 GB workstation it ran out of memory within two
+runs with `n_jobs=-1`, and each worker holds its own ~2.4 GB copy of the
+camera-ready fold. On a 32-thread, 64 GB workstation it ran out of memory within two
 minutes. Cap the workers before running it, e.g. `LOKY_MAX_CPU_COUNT=6`, and
 budget roughly 10 GB plus 2.5 GB per worker. For a
 quick end-to-end pipeline check, run just the fast two:
@@ -472,7 +474,7 @@ pip install -e '.[llm]'                      # adds the anthropic SDK + httpx
 proforma20q build && proforma20q baselines --which naive,fade
 
 # 2. Draw the LLM sample from your build. Deterministic; prints MATCH when it
-#    reproduces the pinned R14 sample (fingerprint 6959e3be8c6674fa).
+#    reproduces the pinned camera-ready sample (fingerprint 6959e3be8c6674fa).
 proforma20q llm sample --out results/llm/llm_sample.csv --expect-fingerprint 6959e3be8c6674fa
 
 # 3. Check what would be sent, and roughly how many tokens. No API call.
@@ -531,7 +533,7 @@ shipped prompts against their pinned digests. Library use: `proforma20q.llm.samp
 
 **What the pipeline does.** The sample is the paper's var-block design: 133
 firms whose scale account is present at the origin, contiguous blocks of 4–20
-origins per firm, calendar-balanced, seed `20260615` (2,081 origins on R14), plus
+origins per firm, calendar-balanced, seed `20260615` (2,081 origins on the camera-ready build), plus
 a 200-origin decoding-noise subset (`…__noise.csv`, seed `20260616`). Each origin's
 prompt carries 12 quarters of history in USD millions for the primitives the firm
 reports at the origin, plus its FF48 industry. The model forecasts the primitives
@@ -577,15 +579,16 @@ models:
 ```
 
 **Comparing with the paper's LLM column: not directly.** The paper's LLM column
-was elicited on a sample drawn from the R13 build (fingerprint
-`5715abbe3f9f5c3f`) and then re-scored on R14. This package draws its sample from
-your R14 build (`6959e3be8c6674fa`): a new sample of 2,081 origins that overlaps
-the paper's only partly. Scores from `llm score` are therefore comparable with
+was elicited on the paper's LLM sample, drawn on the paper-submission build
+(fingerprint `5715abbe3f9f5c3f`, 2,103 origins), and then re-scored on the
+camera-ready build. This package draws the camera-ready LLM sample from your
+camera-ready build (`6959e3be8c6674fa`): a new sample of 2,081 origins that
+overlaps the paper's only partly. Scores from `llm score` are therefore comparable with
 each other and with Forma and the baselines on the same sample, but not with
 the numbers in the [LLM track table](#llm-track). A fresh WRDS pull is a newer
 Compustat vintage and may not reproduce the pinned fingerprint. `llm sample` then
 prints MISMATCH, and its scores are comparable only with runs on the same sample.
-Reference forecasts for the paper's models on the R14 sample, which would let a
+Reference forecasts for the paper's models on the camera-ready LLM sample, which would let a
 new model be ranked against them without re-querying, are planned as a gated
 Hugging Face artifact. They are not part of this package yet.
 
@@ -622,7 +625,7 @@ bit-identical to the canonical snapshot.
 2. **Pin the query.** The exact WRDS SQL lives in `src/proforma20q/download.py`;
    the sample window and filters are in `src/proforma20q/configs/task.yaml`.
 3. **Pin the target space.** Build with `--reg-stats canonical` so your targets
-   are normalized against the published R14 statistics rather than re-estimated
+   are normalized against the published camera-ready statistics rather than re-estimated
    from your own vintage — see [Which reg-stats?](#which-reg-stats-the-flag-that-changes-your-ground-truth).
    The statistics are gated; the build fetches and md5-verifies them on first
    use, and **fails rather than silently re-estimating** — a re-estimated target
@@ -635,7 +638,7 @@ bit-identical to the canonical snapshot.
    so it ships from the [gated dataset repo](#code-and-data-are-licensed-separately)
    as `checksums/canonical_column_stats.json` and `report-drift` fetches it.
    Provenance: the md5 pins and the distribution summary both come from the
-   canonical R14 build itself: the *internal* research builder's output,
+   canonical camera-ready build itself: the *internal* research builder's output,
    `r14_node_optionD_indfe_val8`. This package's builder, run on the same
    panel, reproduces it with zero row delta and worst |Δsd| 1e-06 (see the
    calibration below). The statistics are order-invariant, so the two builders'
@@ -671,7 +674,7 @@ bit-identical to the canonical snapshot.
    | per column, \|Δ sd\| (z units) | ≤ 0.05 |
    | per column, \|Δ coverage\| (fraction finite) | ≤ 0.02 |
 
-   Calibration, measured on R14: the same task built by this package versus the
+   Calibration, measured on the camera-ready build: the same task built by this package versus the
    internal builder off the same panel gives **0 of 2,497 columns out of
    tolerance** in every split (row delta 0, worst \|Δ mean\| 0, worst
    \|Δ sd\| 1e-06). The package's re-estimated regularization statistics
@@ -765,7 +768,7 @@ cells, yet still occupy grid positions the bitmap counts through.
 > gives R² **0.314882** / MAE **0.407663**, against **0.314885** / **0.407668**
 > on the canonical build itself. Those are sixth-decimal moves, well inside the
 > precision the paper reports. Dropping the mask and scoring on your own model's
-> coverage would instead change the sample itself. (On R13, a vintage
+> coverage would instead change the sample itself. (On the paper-submission build, a vintage
 > with 0.24% test-row drift realigned 99.74% of cells, with the same
 > sixth-decimal outcome.)
 
@@ -791,7 +794,7 @@ pipeline's to ~15 significant digits:
 | ElasticNet | 0.2825 | 0.282 |
 | Forma (released 5-seed Gaussian mixture) | 0.3149 | 0.315 |
 
-The ElasticNet row scores the research pipeline's R14 forecast with this
+The ElasticNet row scores the research pipeline's camera-ready forecast with this
 repo's `evaluate`. That forecast comes from the same scikit-learn estimator
 and grid as `baselines --which elasticnet`. Its R² (0.28248669203808174) and
 MAE (0.4488147199216988) agree with the research pipeline's to the last
@@ -901,10 +904,10 @@ Table 1 (Panel A = squared-error track, Panel B = absolute-error track):
 
 | artifact | size | md5 | for |
 |---|---|---|---|
-| `forma_fgrid__pf_full__test__predictions.parquet` | 3.7 GB | `2994e73f…` | canonical R14 **Forma** 5-seed Gaussian mixture (squared-error track). Pool your model against it to reproduce the **Panel A** Full column, or rebuild the mask from it. |
+| `forma_fgrid__pf_full__test__predictions.parquet` | 3.7 GB | `2994e73f…` | canonical camera-ready **Forma** 5-seed Gaussian mixture (squared-error track). Pool your model against it to reproduce the **Panel A** Full column, or rebuild the mask from it. |
 | `ffnn_linear_b50__pf_full__test__predictions.parquet` | 4.8 GB | `a6b331f4…` | **FFNN (linear)** 5-seed mixture — Panel A comparator row. |
 | `ffnn_large_b50__pf_full__test__predictions.parquet` | 4.8 GB | `a7beb784…` | **FFNN (large)** 5-seed mixture — Panel A comparator row. |
-| `forma_lap05_fgrid__pf_full__test__predictions.parquet` | 3.7 GB | `81c137a3…` | canonical R14 **Forma** Laplace mixture (absolute-error track) — the **Panel B** Full column. |
+| `forma_lap05_fgrid__pf_full__test__predictions.parquet` | 3.7 GB | `81c137a3…` | canonical camera-ready **Forma** Laplace mixture (absolute-error track) — the **Panel B** Full column. |
 | `forma_lap05_fgrid__pf_full__test__predictions.nll.json` | 33 B | `a3d8659a…` | the Laplace file's **family sidecar**. Keep it next to the parquet (the evaluator reads `{stem}.nll.json`); without it the file is **silently scored as Gaussian**. |
 | `full_sample_mask_bits.npy` | 74 MB | `5a36dd44…` | the 379,859,933-cell Full-sample mask (grid-aligned packbits, no firm ids); pass to `evaluate --sample-mask`. |
 | `full_sample_grid_rows.parquet` | 2.0 MB | `3a6cfbc9…` | the canonical **row index** (`grid_row, firm, origin`) the mask is a bitmap over — 395,535 rows. Pass as `evaluate --grid-rows` to apply the mask to a vintage-drifted rebuild; see [the mask section](#reproduce-the-papers-pooled-columns). It carries gvkeys, hence the gate. |

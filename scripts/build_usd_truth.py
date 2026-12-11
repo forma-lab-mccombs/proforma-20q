@@ -54,7 +54,7 @@ an artefact of your query's row order, not a property of the data.
 Rows outside the benchmark's own sample (e.g. the SIC 6000-6999 financial
 exclusion, or quarters without a valid size deflator) are NOT removed. They are
 harmless -- the merge is an inner join, so firm-quarters the forecasts do not
-cover simply do not match. (Since R14 the benchmark applies no CRSP link-window
+cover simply do not match. (Since the camera-ready build the benchmark applies no CRSP link-window
 trim, so a plain comp.fundq pull has no CRSP-defined rows to remove.) The
 closing firm/quarter counts therefore describe this file, not the mergeable
 panel.

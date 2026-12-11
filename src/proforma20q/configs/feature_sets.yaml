@@ -203,7 +203,7 @@ feature_sets:
   # pf_avail - pf_full minus five features that are effectively absent in the
   # training window (1970-1994) but present in val/test, which makes them
   # untrained-but-predicted under no_cv:false and tiny-sample-fragile under
-  # no_cv:true. Dropped (train tuple counts, r9 build, account_id 0..81):
+  # no_cv:true. Dropped (train tuple counts on an early internal build, account_id 0..81):
   #   txbcofq  (0  train / 104k val / 393k test) - literally zero in train
   #   stkcoq   (0  train / 133k val / 355k test) - literally zero in train
   #   drcq     (7  train / 143k val / 375k test)

@@ -25,10 +25,11 @@ def test_task_config_matches_paper():
     assert task["feature_engineering"]["yoy_changes"] == 8
 
 
-def test_r14_task_definition_has_no_crsp_link_and_a_total_kurtosis_3_target():
-    """R14 drops the CRSP link-window trim (the universe is comp.fundq +
-    co_industry alone) and fixes the asinh-k target to TOTAL kurtosis 3 (R13
-    effectively targeted 6). Both are part of the task definition."""
+def test_camera_ready_task_definition_has_no_crsp_link_and_a_total_kurtosis_3_target():
+    """The camera-ready build drops the CRSP link-window trim (the universe is
+    comp.fundq + co_industry alone) and fixes the asinh-k target to TOTAL
+    kurtosis 3 (the paper-submission build effectively targeted 6). Both are part of
+    the task definition."""
     task = load_task_config()
     assert task["benchmark"]["task_version"] == "r14"
     assert "crsp_link" not in task["universe"]

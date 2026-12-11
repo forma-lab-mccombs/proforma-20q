@@ -97,7 +97,7 @@ def test_sync_run_archives_and_resumes(build):
     assert recs[0]["usage"]["output_tokens"] == 2000 and "user_msg" in recs[0]
     meta = json.loads((run_dir / R.RUN_META).read_text())
     assert meta["sample_fingerprint"] == build[2].fingerprint
-    assert meta["sample_matches_r14_pin"] is False and len(meta["system_prompt_sha256"]) == 64
+    assert meta["sample_matches_camera_ready_pin"] is False and len(meta["system_prompt_sha256"]) == 64
 
     p2 = FakeProvider()
     s2 = R.run(_cfg(build, mode="sync"), p2)
@@ -476,7 +476,7 @@ def test_unsuffixed_account_map_validated_against_reference(tmp_path):
     ok = tmp_path / "ok" / "account_id_map.csv"
     ok.parent.mkdir()
     pd.concat([ref, pd.DataFrame({"account_id": [900], "account_name": ["dvpq"]})]).to_csv(
-        ok, index=False)                                 # a superset (the R14 82-entry case)
+        ok, index=False)                                 # a superset (the camera-ready 82-entry case)
     assert len(load_account_map(ok)) == len(ref) + 1
     bad = tmp_path / "bad" / "account_id_map.csv"
     bad.parent.mkdir()

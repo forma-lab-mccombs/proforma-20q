@@ -49,23 +49,25 @@ LLM_MAX_BLOCK = 20
 LLM_NOISE_N = 200
 LLM_NOISE_SEED_OFFSET = 1        # the noise subset is drawn with seed + 1
 
-# The R14 sample: this package's recipe run on the canonical R14 build
-# (tag r14_node_optionD_indfe_val8). NEW in this package -- it is not the sample
-# the paper's LLM column was drawn on (that one was drawn on the R13 build; see
-# below). A fresh WRDS pull is a different Compustat vintage, so a rebuild can
+# The camera-ready LLM sample: this package's recipe run on the canonical
+# camera-ready build (tag r14_node_optionD_indfe_val8). NEW in this package --
+# it is not the paper's LLM sample (that one was drawn on the paper-submission build;
+# see below). A fresh WRDS pull is a different Compustat vintage, so a rebuild can
 # fingerprint differently; the check then reports a mismatch rather than
 # passing silently.
-R14_SAMPLE_FINGERPRINT = "6959e3be8c6674fa"
-R14_NOISE_FINGERPRINT = "b90ceafb7fa16058"
-R14_SAMPLE_N_ORIGINS = 2081
-R14_POOL_N_ORIGINS = 370934     # eligible pool on the canonical R14 build
-R14_POOL_N_FIRMS = 13299
+CAMERA_READY_SAMPLE_FINGERPRINT = "6959e3be8c6674fa"
+CAMERA_READY_NOISE_FINGERPRINT = "b90ceafb7fa16058"
+CAMERA_READY_SAMPLE_N_ORIGINS = 2081
+CAMERA_READY_POOL_N_ORIGINS = 370934     # eligible pool on the canonical camera-ready build
+CAMERA_READY_POOL_N_FIRMS = 13299
 
-# The paper's LLM column (camera-ready): drawn on the R13 build, then re-scored
-# on R14 without re-querying (companion repo README, "The LLM column on R14").
-# Recorded for reference; this package cannot regenerate it from an R14 build.
-PAPER_R13_SAMPLE_FINGERPRINT = "5715abbe3f9f5c3f"
-PAPER_R13_NOISE_FINGERPRINT = "cec4a58adfcda085"
+# The paper's LLM sample (used in the camera-ready LLM column): drawn on the
+# paper-submission build, then re-scored on the camera-ready build without
+# re-querying (companion repo README, "The LLM column on the camera-ready
+# build"). Recorded for
+# reference; this package cannot regenerate it from a camera-ready build.
+SUBMISSION_SAMPLE_FINGERPRINT = "5715abbe3f9f5c3f"
+SUBMISSION_NOISE_FINGERPRINT = "cec4a58adfcda085"
 
 QBASE = "1969Q4"                 # tuple integer-quarter origin (q161 == 2010Q1)
 SCALE_ACCOUNT = "scale"
@@ -169,7 +171,7 @@ def load_account_map(path) -> dict[int, str]:
 
 def check_unsuffixed_account_map(amap: dict[int, str], path) -> None:
     """An unsuffixed ``account_id_map.csv`` (research layout) can be shared
-    across feature sets -- R14's holds 82 accounts, a superset of pf_full's.
+    across feature sets -- the camera-ready build's holds 82 accounts, a superset of pf_full's.
     Its ids are what the tuple file is keyed by, so it is the right map to
     use; but every account of the shipped pf_full reference map must be in it,
     or the map belongs to some other build."""
@@ -437,8 +439,8 @@ class LLMSample:
     params: dict = field(default_factory=dict)
 
     @property
-    def matches_r14(self) -> bool:
-        return self.fingerprint == R14_SAMPLE_FINGERPRINT
+    def matches_camera_ready(self) -> bool:
+        return self.fingerprint == CAMERA_READY_SAMPLE_FINGERPRINT
 
 
 def draw_llm_sample(processed_dir, tag: str | None = None, *, feature_set: str | None = None,
