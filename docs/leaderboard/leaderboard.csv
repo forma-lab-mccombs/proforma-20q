@@ -1,20 +1,20 @@
-track,metric,model_id,name,family,score,cells,description,link
-full,r2,forma_fgrid,Forma (Gaussian),Forma,0.3149,379859933,5-seed Gaussian mixture,https://github.com/forma-lab-mccombs/forma-release
-full,mae,forma_lap05_fgrid,Forma (Laplace),Forma,0.3735,379859933,5-seed Laplace mixture,https://github.com/forma-lab-mccombs/forma-release
-full,r2,sklearn_random_forest,Random Forest,Machine learning,0.2944,379859933,one forest per item and horizon,https://github.com/forma-lab-mccombs/forma-release/blob/main/scripts/regen_rf.py
-full,r2,sklearn_elasticnet,Elastic Net,Machine learning,0.2825,379859933,one model per item and horizon,src/proforma20q/baselines/sklearn_models.py
-full,r2,ffnn_linear_b50,Linear network (FFNN),Machine learning,0.2808,379859933,"no hidden layer, 5-seed mixture",https://github.com/forma-lab-mccombs/forma-release/blob/main/src/forma/models/ffnn.py
-full,r2,ffnn_large_b50,Large network (FFNN),Machine learning,0.2388,379859933,"three hidden layers, 5-seed mixture",https://github.com/forma-lab-mccombs/forma-release/blob/main/src/forma/models/ffnn.py
-full,r2,fade,Fade / AR(1),Statistical,0.2013,379859933,each item fades toward its mean,src/proforma20q/baselines/naive.py
-full,r2,naive,Seasonal random walk,Statistical,-0.0396,379859933,repeats the same fiscal quarter of an earlier year,src/proforma20q/baselines/naive.py
-full,mae,naive,Seasonal random walk,Statistical,0.458,379859933,repeats the same fiscal quarter of an earlier year,src/proforma20q/baselines/naive.py
-full,r2,chronos_raw,Chronos-2 (mean),Foundation model,0.1408,379859933,"zero-shot, conditional mean",https://github.com/forma-lab-mccombs/forma-release/blob/main/src/forma/models/chronos_ts.py
-full,mae,chronos_raw_med,Chronos-2 (median),Foundation model,0.4473,379859933,"zero-shot, median",https://github.com/forma-lab-mccombs/forma-release/blob/main/src/forma/models/chronos_ts.py
-llm,r2,forma_fgrid,Forma (Gaussian),Forma,0.321,2161399,5-seed Gaussian mixture,https://github.com/forma-lab-mccombs/forma-release
-llm,mae,forma_lap05_fgrid,Forma (Laplace),Forma,0.3455,2161399,5-seed Laplace mixture,https://github.com/forma-lab-mccombs/forma-release
-llm,r2,claude_opus_4_8,Claude Opus 4.8,Frontier LLM,0.1952,2161399,"prompted, unstructured arm",https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm
-llm,mae,claude_opus_4_8,Claude Opus 4.8,Frontier LLM,0.3613,2161399,"prompted, unstructured arm",https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm
-llm,r2,gpt_5_5,GPT-5.5,Frontier LLM,0.1843,2161399,"prompted, unstructured arm",https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm
-llm,mae,gpt_5_5,GPT-5.5,Frontier LLM,0.3627,2161399,"prompted, unstructured arm",https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm
-llm,r2,claude_sonnet_5,Claude Sonnet 5,Frontier LLM,0.1654,2161399,"prompted, unstructured arm",https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm
-llm,mae,claude_sonnet_5,Claude Sonnet 5,Frontier LLM,0.3683,2161399,"prompted, unstructured arm",https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm
+track,metric,model_id,name,family,score,cells,description,link,sample,coverage
+full,r2,forma_fgrid,Forma (Gaussian),Forma,0.3149,379859933,5-seed Gaussian mixture,https://github.com/forma-lab-mccombs/forma-release,,
+full,mae,forma_lap05_fgrid,Forma (Laplace),Forma,0.3735,379859933,5-seed Laplace mixture,https://github.com/forma-lab-mccombs/forma-release,,
+full,r2,sklearn_random_forest,Random Forest,Machine learning,0.2944,379859933,one forest per item and horizon,https://github.com/forma-lab-mccombs/forma-release/blob/main/scripts/regen_rf.py,,
+full,r2,sklearn_elasticnet,Elastic Net,Machine learning,0.2825,379859933,one model per item and horizon,src/proforma20q/baselines/sklearn_models.py,,
+full,r2,ffnn_linear_b50,Linear network (FFNN),Machine learning,0.2808,379859933,"no hidden layer, 5-seed mixture",https://github.com/forma-lab-mccombs/forma-release/blob/main/src/forma/models/ffnn.py,,
+full,r2,ffnn_large_b50,Large network (FFNN),Machine learning,0.2388,379859933,"three hidden layers, 5-seed mixture",https://github.com/forma-lab-mccombs/forma-release/blob/main/src/forma/models/ffnn.py,,
+full,r2,fade,Fade / AR(1),Statistical,0.2013,379859933,each item fades toward its mean,src/proforma20q/baselines/naive.py,,
+full,r2,naive,Seasonal random walk,Statistical,-0.0396,379859933,repeats the same fiscal quarter of an earlier year,src/proforma20q/baselines/naive.py,,
+full,mae,naive,Seasonal random walk,Statistical,0.458,379859933,repeats the same fiscal quarter of an earlier year,src/proforma20q/baselines/naive.py,,
+full,r2,chronos_raw,Chronos-2 (mean),Foundation model,0.1408,379859933,"zero-shot, conditional mean",https://github.com/forma-lab-mccombs/forma-release/blob/main/src/forma/models/chronos_ts.py,,
+full,mae,chronos_raw_med,Chronos-2 (median),Foundation model,0.4473,379859933,"zero-shot, median",https://github.com/forma-lab-mccombs/forma-release/blob/main/src/forma/models/chronos_ts.py,,
+llm,r2,forma_fgrid,Forma (Gaussian),Forma,0.321,2161399,5-seed Gaussian mixture,https://github.com/forma-lab-mccombs/forma-release,,
+llm,mae,forma_lap05_fgrid,Forma (Laplace),Forma,0.3455,2161399,5-seed Laplace mixture,https://github.com/forma-lab-mccombs/forma-release,,
+llm,r2,claude_opus_4_8,Claude Opus 4.8,Frontier LLM,0.1952,2161399,"prompted, unstructured arm",https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm,,
+llm,mae,claude_opus_4_8,Claude Opus 4.8,Frontier LLM,0.3613,2161399,"prompted, unstructured arm",https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm,,
+llm,r2,gpt_5_5,GPT-5.5,Frontier LLM,0.1843,2161399,"prompted, unstructured arm",https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm,,
+llm,mae,gpt_5_5,GPT-5.5,Frontier LLM,0.3627,2161399,"prompted, unstructured arm",https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm,,
+llm,r2,claude_sonnet_5,Claude Sonnet 5,Frontier LLM,0.1654,2161399,"prompted, unstructured arm",https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm,,
+llm,mae,claude_sonnet_5,Claude Sonnet 5,Frontier LLM,0.3683,2161399,"prompted, unstructured arm",https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm,,
