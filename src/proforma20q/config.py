@@ -27,7 +27,7 @@ CANONICAL_TAG = "r14_node_optionD_indfe_val8"
 # The canonical regularization statistics, gated. Published alongside the model
 # weights so the (mu, sigma, k) defining the target space have a single source
 # of truth shared with the trained models. The digest is over the published
-# R14 file, which is byte-identical to the canonical build's own
+# camera-ready file, which is byte-identical to the canonical build's own
 # ``regularization_stats__pf_full__r14_node_optionD_indfe_val8.parquet``
 # (15,076 (feature, quarter) rows; the md5 checksums.json pins too).
 REG_STATS_REMOTE = "reference/regularization_stats.parquet"
@@ -55,7 +55,7 @@ def ensure_canonical_reg_stats(tag: str = CANONICAL_TAG) -> Path:
     ``forma-lab-mccombs/forma`` repository and verifies its md5.
 
     Passing the result (or ``--reg-stats canonical``) to the build pins the
-    target / eval normalization to the published R14 space, so the scored
+    target / eval normalization to the published camera-ready space, so the scored
     targets are independent of the builder's Compustat vintage and BLAS/LAPACK
     stack. Raises :class:`proforma20q.gated.GatedArtifactError` if the file is
     neither local nor reachable -- never silently re-estimates, because a

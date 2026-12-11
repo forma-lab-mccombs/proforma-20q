@@ -16,15 +16,15 @@ The bundle is one file per point-track exhibit of Table 1, plus the
 density-family sidecar, the coverage mask, its row index, and the per-horizon
 calibration series:
 
-* ``forma_fgrid__pf_full__test__predictions.parquet`` -- the canonical R14
-  Forma 5-seed Gaussian mixture forecast (squared-error track). Pool your
+* ``forma_fgrid__pf_full__test__predictions.parquet`` -- the canonical
+  camera-ready Forma 5-seed Gaussian mixture forecast (squared-error track). Pool your
   model against it to reproduce the paper's Panel A Full column, or rebuild
   the pooled mask from it with ``scripts/build_full_sample_mask.py``.
 * ``ffnn_linear_b50__pf_full__test__predictions.parquet`` and
   ``ffnn_large_b50__pf_full__test__predictions.parquet`` -- the two FFNN
   5-seed mixture forecasts (the Panel A comparator rows).
 * ``forma_lap05_fgrid__pf_full__test__predictions.parquet`` -- the canonical
-  R14 Forma Laplace mixture (absolute-error track; the Panel B Full column),
+  camera-ready Forma Laplace mixture (absolute-error track; the Panel B Full column),
   plus its ``forma_lap05_fgrid__pf_full__test__predictions.nll.json`` family
   sidecar. KEEP THE SIDECAR NEXT TO THE PARQUET: the evaluator resolves the
   density family from ``{stem}.nll.json`` and silently defaults to Gaussian
@@ -78,9 +78,10 @@ from proforma20q.gated import (  # noqa: E402
 )
 
 # filename -> md5 (pinned; the mask hash also lives in full_sample_mask.manifest.json).
-# R14. Every digest was computed 2026-11-13 over the exact bytes staged for upload
-# (the forecasts are the same files the paper's R14 pools scored; the mask and
-# row index were rebuilt from the R14 Forma mixture with
+# Camera-ready build. Every digest was computed 2026-11-13 over the exact bytes
+# staged for upload (the forecasts are the same files the paper's camera-ready
+# pools scored; the mask and row index were rebuilt from the camera-ready Forma
+# mixture with
 # `build_full_sample_mask.py --expect 379859933`).
 ARTIFACTS: dict[str, str] = {
     "forma_fgrid__pf_full__test__predictions.parquet": "2994e73f2706eb8aa4a7cfdcd018ee3f",

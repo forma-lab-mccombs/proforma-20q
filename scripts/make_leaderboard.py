@@ -194,7 +194,8 @@ MAE is scored on a median forecast, so only models that publish one are ranked h
 ### LLM track
 
 {n_llm} frontier LLMs, queried on a fixed-budget sample of {LLM_ORIGINS:,} forecast origins ({llm_n:,} cells),
-with Forma re-scored on the same cells. The LLMs' links go to the prompting harness and its prompts.
+with Forma re-scored on the same cells. The LLMs' links go to the prompting harness and its prompts. To run a new LLM
+with your own API key, see [Evaluating an LLM](docs/evaluating-an-llm.md).
 
 {table(rows, 'llm', 'r2')}
 

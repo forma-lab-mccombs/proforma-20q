@@ -184,6 +184,8 @@ track if its prompts and the harness that queries it and parses its answers are
 public. For the current entries that is
 [`scripts/llm`](https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm)
 in forma-release, with the prompts also in [`docs/prompts/`](docs/prompts/).
+A new LLM run with this package's own `proforma20q llm` harness meets the rule
+as it stands; see [Evaluating an LLM](docs/evaluating-an-llm.md).
 
 To submit:
 

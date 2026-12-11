@@ -1,0 +1,317 @@
+"""``proforma20q llm ...`` subcommands.
+
+    proforma20q llm sample  [--processed DIR] [--out FILE]      # draw + fingerprint the sample
+    proforma20q llm prompts                                     # verify the shipped prompt arms
+    proforma20q llm run     --sample FILE --model ID [--dry-run] [--mode batch|sync]
+    proforma20q llm score   --sample FILE --model ID [--compare F ...] [--against baselines]
+    proforma20q llm cost    --model ID [--rates rates.yaml]
+
+Only ``run`` without ``--dry-run`` makes network calls (and spends money).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+DEFAULT_OUT = "results/llm"
+
+
+def _sample_default(processed: str, tag: str | None) -> Path:
+    from .sample import build_suffix
+    return Path(DEFAULT_OUT) / f"llm_sample__{build_suffix(tag)}.csv"
+
+
+def cmd_sample(args) -> int:
+    from .sample import (
+        CAMERA_READY_NOISE_FINGERPRINT,
+        CAMERA_READY_SAMPLE_FINGERPRINT,
+        SUBMISSION_SAMPLE_FINGERPRINT,
+        check_fingerprint,
+        draw_llm_sample,
+        write_sample,
+    )
+    try:
+        s = draw_llm_sample(args.processed, args.tag, n_firms=args.n_firms, seed=args.seed,
+                            noise_n=args.noise_n)
+    except FileNotFoundError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    out = Path(args.out) if args.out else _sample_default(args.processed, args.tag)
+    noise_out = out.with_name(out.stem + "__noise.csv")
+    write_sample(s.sample, out)
+    write_sample(s.noise, noise_out)
+    print(f"Eligible pool: {s.pool_n_origins:,} origins over {s.pool_n_firms:,} firms")
+    print(f"Sample: {len(s.sample):,} origins, {s.sample['gvkey'].nunique():,} firms "
+          f"(var-block {s.params['min_block']}-{s.params['max_block']}, seed {s.params['seed']}) "
+          f"-> {out}")
+    print(f"  fingerprint {s.fingerprint}")
+    print(f"Noise subset: {len(s.noise):,} origins (seed {s.params['noise_seed']}) -> {noise_out}")
+    print(f"  fingerprint {s.noise_fingerprint}")
+    default_design = (args.n_firms, args.seed, args.noise_n) == (133, 20260615, 200)
+    if default_design:
+        if (s.fingerprint == CAMERA_READY_SAMPLE_FINGERPRINT
+                and s.noise_fingerprint == CAMERA_READY_NOISE_FINGERPRINT):
+            print("MATCH: this is the pinned camera-ready LLM sample "
+                  f"({CAMERA_READY_SAMPLE_FINGERPRINT}).")
+        else:
+            print("MISMATCH: the pinned camera-ready LLM sample is "
+                  f"{CAMERA_READY_SAMPLE_FINGERPRINT} (noise {CAMERA_READY_NOISE_FINGERPRINT}). "
+                  "Expected on a different Compustat vintage or a non-canonical build; runs on "
+                  "this sample are not comparable to runs on the pinned one.")
+    print("(The paper's LLM column used a different sample, drawn on the paper-submission build, "
+          f"{SUBMISSION_SAMPLE_FINGERPRINT}; it cannot be regenerated from a camera-ready "
+          "build.)")
+    print("The sample files hold Compustat-derived firm identifiers: keep them out of git.")
+    if args.expect_fingerprint and not check_fingerprint(s.fingerprint, args.expect_fingerprint):
+        print(f"ERROR: fingerprint {s.fingerprint} != --expect-fingerprint "
+              f"{args.expect_fingerprint}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def cmd_prompts(args) -> int:
+    from .prompt import PROMPT_VERSIONS, verify_prompt
+    ok = True
+    for v in PROMPT_VERSIONS:
+        r = verify_prompt(v)
+        good = r["file_md5_ok"] and r["loaded_sha256_ok"]
+        ok &= good
+        print(f"  [{'OK' if good else 'FAIL'}] {v:<12} file md5 {r['file_md5']}  "
+              f"loaded sha256 {r['loaded_sha256']}")
+    return 0 if ok else 1
+
+
+def _provider(args):
+    from .providers import make_provider
+    kw = dict(effort=args.effort, max_tokens=args.max_tokens, base_url=args.base_url,
+              extra_headers=args.header or [], poll_secs=args.poll_secs)
+    if getattr(args, "openai_api", None):
+        kw["api_mode"] = args.openai_api
+    return make_provider(args.provider, args.model, **kw)
+
+
+def cmd_run(args) -> int:
+    from .providers import ProviderError
+    from .run import RunConfig, run
+    try:
+        provider = _provider(args)
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return 2
+    cfg = RunConfig(processed=args.processed, tag=args.tag, sample=args.sample, out=args.out,
+                    prompt_version=args.prompt_version, industry=not args.no_industry,
+                    present_in_q0=not args.any_history, expect_fingerprint=args.expect_fingerprint,
+                    mode=args.mode, limit=args.limit, concurrency=args.concurrency,
+                    dry_run=args.dry_run, overwrite=args.overwrite,
+                    log_prompts=not args.no_log_prompts, wait=not args.no_wait)
+    try:
+        run(cfg, provider)
+    except FileNotFoundError as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    except ProviderError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        print("  Nothing was billed for the request that failed; rerun the same command once "
+              "fixed (answered origins are kept).", file=sys.stderr)
+        return 2
+    return 0
+
+
+def _need_run_dir(args) -> bool:
+    if args.run_dir or args.model:
+        return True
+    print("pass --model (with --prompt-version/--out) or --run-dir", file=sys.stderr)
+    return False
+
+
+def cmd_score(args) -> int:
+    if not _need_run_dir(args):
+        return 2
+    from .cost import summarize_cost
+    from .run import RESPONSES, RUN_META, read_archive, run_dir_for
+    from .sample import BuildPaths, read_sample
+    from .score import build_forecast, forecast_name, load_sample_truth, score, write_llm_forecast
+
+    run_dir = Path(args.run_dir) if args.run_dir else run_dir_for(args.out, args.prompt_version,
+                                                                  args.model)
+    if not (run_dir / RUN_META).exists():
+        print(f"No run found at {run_dir} (missing {RUN_META}).", file=sys.stderr)
+        return 2
+    meta = json.loads((run_dir / RUN_META).read_text(encoding="utf-8"))
+    try:
+        df, report = build_forecast(run_dir, args.processed, args.tag, args.sample)
+    except (FileNotFoundError, ValueError) as e:
+        print(str(e), file=sys.stderr)
+        return 2
+    name = forecast_name(run_dir)
+    fc_path = run_dir / f"{name}__predictions.parquet"
+    if df.empty:
+        print("No scoreable rows: nothing answered yet?", file=sys.stderr)
+        print(json.dumps(report, indent=2))
+        return 1
+    write_llm_forecast(df, fc_path)
+    print(f"Forecast: {report['n_rows']:,} rows from {report['n_origins_scored']:,}/"
+          f"{report['n_sample']:,} origins -> {fc_path}")
+    print(f"  dropped: {report['origins_dropped'] or 'none'}; truncated completions: "
+          f"{report['n_truncated_completions']}")
+    cost = summarize_cost(read_archive(run_dir / RESPONSES), meta["model"],
+                          batch=meta.get("mode") == "batch", rates_path=args.rates,
+                          max_tokens=meta.get("max_tokens"))   # priced per record by batch_id
+    report["cost"] = cost
+    _print_cost(cost)
+
+    paths = BuildPaths.resolve(args.processed, args.tag)
+    truth_path = Path(args.truth) if args.truth else paths.processed_dir / f"tabular_test__{paths.suffix}.parquet"
+    if not truth_path.exists():
+        print(f"Ground truth not found at {truth_path}; wrote the forecast but did not score.",
+              file=sys.stderr)
+        (run_dir / "score_report.json").write_text(json.dumps(report, indent=2, default=str),
+                                                    encoding="utf-8")
+        return 2
+    forecasts = {name: fc_path}
+    for f in args.compare or []:
+        forecasts[Path(f).stem.replace("__predictions", "")] = Path(f)
+    if args.against == "baselines":
+        for b in ("naive", "fade", "elasticnet", "linear"):
+            p = Path(args.baseline_dir) / f"{b}__predictions.parquet"
+            if p.exists():
+                forecasts.setdefault(b, p)
+    truth = load_sample_truth(truth_path, read_sample(args.sample))
+    print(f"Truth: {len(truth):,} sample origins from {truth_path.name}")
+    res = score(forecasts, truth)
+    lb = res.leaderboard("r2")
+    print("\n=== LLM-sample leaderboard (global pool) ===")
+    print(lb.to_string(index=False))
+    out_dir = Path(args.metrics_out) if args.metrics_out else run_dir / "metrics"
+    res.write_csvs(out_dir)
+    report["leaderboard"] = lb.to_dict("records")
+    report["n_common"] = res.n_common
+    report["invariant_ok"] = res.invariant_ok
+    (run_dir / "score_report.json").write_text(json.dumps(report, indent=2, default=str),
+                                                encoding="utf-8")
+    print(f"\nMetrics -> {out_dir}; report -> {run_dir / 'score_report.json'}")
+    return 0 if res.invariant_ok else 1
+
+
+def _print_cost(c: dict) -> None:
+    t = c["tokens"]
+    print(f"Usage: {c['billed_calls']:,} billed call(s); input {t.get('input_tokens', 0):,}, "
+          f"output {t.get('output_tokens', 0):,}, cache read {t.get('cache_read_input_tokens', 0):,}, "
+          f"cache write {t.get('cache_creation_input_tokens', 0):,}")
+    if c["cost_usd"] is None:
+        print(f"  cost: unknown -- {c['note']}")
+    else:
+        how = (f"x{c['multiplier']} of list" if c.get("multiplier") is not None
+               else f"batch calls x{c['batch_discount']}, sync calls at list")
+        print(f"  cost: ${c['cost_usd']:.2f} at {c['pricing']} rates ({how})"
+              + (f"; ${c['cost_per_call_usd']:.4f}/call" if c["cost_per_call_usd"] else ""))
+    if c.get("near_max_tokens_calls"):
+        print(f"  WARNING: {c['near_max_tokens_calls']} call(s) used >= 94% of max_tokens "
+              "(possible truncation)")
+
+
+def cmd_cost(args) -> int:
+    if not _need_run_dir(args):
+        return 2
+    from .cost import summarize_cost
+    from .run import RESPONSES, RUN_META, read_archive, run_dir_for
+    run_dir = Path(args.run_dir) if args.run_dir else run_dir_for(args.out, args.prompt_version,
+                                                                  args.model)
+    if not (run_dir / RESPONSES).exists():
+        print(f"No archive at {run_dir / RESPONSES}", file=sys.stderr)
+        return 2
+    meta = json.loads((run_dir / RUN_META).read_text(encoding="utf-8")) if (run_dir / RUN_META).exists() else {}
+    model = meta.get("model") or args.model
+    batch = (meta.get("mode") == "batch") if meta else args.mode == "batch"
+    c = summarize_cost(read_archive(run_dir / RESPONSES), model, batch=batch,
+                       rates_path=args.rates, max_tokens=meta.get("max_tokens"))
+    _print_cost(c)
+    return 0
+
+
+def _run_dir_args(p, need_model: bool = True) -> None:
+    p.add_argument("--model", required=need_model, help="model id, e.g. claude-opus-5-5 or gpt-5.5")
+    p.add_argument("--prompt-version", default="unstructured", choices=["unstructured", "structured"])
+    p.add_argument("--out", default=DEFAULT_OUT, help="root of the run directories")
+    p.add_argument("--run-dir", default=None, help="explicit run directory (overrides --out/--model)")
+
+
+def add_llm_parser(sub) -> None:
+    llm = sub.add_parser("llm", help="evaluate an LLM on the LLM sample (sample/run/score)",
+                         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    lsub = llm.add_subparsers(dest="llm_command", required=True)
+
+    s = lsub.add_parser("sample", help="draw the LLM evaluation sample from a build and fingerprint it")
+    s.add_argument("--processed", default="data/processed")
+    s.add_argument("--tag", default=None)
+    s.add_argument("--out", default=None, help=f"sample CSV (default {DEFAULT_OUT}/llm_sample__<suffix>.csv)")
+    s.add_argument("--n-firms", type=int, default=133)
+    s.add_argument("--seed", type=int, default=20260615)
+    s.add_argument("--noise-n", type=int, default=200)
+    s.add_argument("--expect-fingerprint", default=None, help="exit 1 unless the sample hashes to this")
+    s.set_defaults(func=cmd_sample)
+
+    pr = lsub.add_parser("prompts", help="verify the shipped prompt arms against their pinned digests")
+    pr.set_defaults(func=cmd_prompts)
+
+    r = lsub.add_parser("run", help="query a model over the sample (resumable)")
+    _run_dir_args(r)
+    r.add_argument("--sample", required=True, help="sample CSV from `llm sample`")
+    r.add_argument("--processed", default="data/processed")
+    r.add_argument("--tag", default=None)
+    r.add_argument("--provider", choices=["anthropic", "openai"], default=None,
+                   help="default: inferred from the model id")
+    r.add_argument("--effort", default="paper",
+                   help="reasoning effort. 'paper' (default): anthropic=high, openai=medium -- "
+                        "what the paper's runs effectively used; 'default': send none (model "
+                        "default); or any level the provider accepts (low/medium/high/xhigh/max)")
+    r.add_argument("--max-tokens", type=int, default=64000)
+    r.add_argument("--mode", choices=["batch", "sync"], default="batch",
+                   help="batch (default; native batch API, ~50%% cheaper, async) or sync")
+    r.add_argument("--concurrency", type=int, default=1, help="sync mode: parallel requests")
+    r.add_argument("--base-url", default=None,
+                   help="API base URL, e.g. a gateway. Anthropic: the root WITHOUT /v1 "
+                        "(default https://api.anthropic.com); OpenAI: INCLUDING /v1 "
+                        "(default https://api.openai.com/v1)")
+    r.add_argument("--header", action="append", default=None,
+                   help="extra HTTP header 'Name: value' (repeatable; e.g. gateway auth)")
+    r.add_argument("--openai-api", choices=["chat", "responses"], default=None,
+                   help="OpenAI wire protocol (default chat; responses returns a reasoning summary)")
+    r.add_argument("--expect-fingerprint", default=None,
+                   help="refuse to run unless the sample hashes to this (>= 8 hex chars)")
+    r.add_argument("--limit", type=int, default=None, help="send at most N new origins this time")
+    r.add_argument("--poll-secs", type=float, default=60.0)
+    r.add_argument("--no-wait", action="store_true", help="batch: submit and exit; rerun to collect")
+    r.add_argument("--dry-run", action="store_true",
+                   help="build every prompt and one example request; no network, no key needed")
+    r.add_argument("--overwrite", action="store_true",
+                   help="move an existing run with different settings aside and start fresh")
+    r.add_argument("--no-industry", action="store_true", help="ablation: omit the FF48 industry line")
+    r.add_argument("--any-history", action="store_true",
+                   help="ablation: ask for items present anywhere in history, not just at Q0")
+    r.add_argument("--no-log-prompts", action="store_true",
+                   help="archive only each user message's sha, not its text")
+    r.set_defaults(func=cmd_run)
+
+    sc = lsub.add_parser("score", help="parse a run, write its forecast parquet, score it")
+    _run_dir_args(sc, need_model=False)
+    sc.add_argument("--sample", required=True)
+    sc.add_argument("--processed", default="data/processed")
+    sc.add_argument("--tag", default=None)
+    sc.add_argument("--truth", default=None, help="explicit tabular_test truth parquet")
+    sc.add_argument("--compare", nargs="*", default=None,
+                    help="other forecast parquets to score on the same sample (e.g. Forma)")
+    sc.add_argument("--against", choices=["baselines"], default=None)
+    sc.add_argument("--baseline-dir", default="results/forecasts")
+    sc.add_argument("--rates", default=None, help="YAML/JSON rate table overriding the defaults")
+    sc.add_argument("--metrics-out", default=None)
+    sc.set_defaults(func=cmd_score)
+
+    co = lsub.add_parser("cost", help="dollar cost of a run from its recorded usage")
+    _run_dir_args(co, need_model=False)
+    co.add_argument("--rates", default=None)
+    co.add_argument("--mode", choices=["batch", "sync"], default="batch",
+                    help="pricing when the run has no run_meta.json")
+    co.set_defaults(func=cmd_cost)

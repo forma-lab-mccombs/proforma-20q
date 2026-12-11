@@ -68,7 +68,8 @@ MAE is scored on a median forecast, so only models that publish one are ranked h
 ### LLM track
 
 Three frontier LLMs, queried on a fixed-budget sample of 2,103 forecast origins (2,161,399 cells),
-with Forma re-scored on the same cells. The LLMs' links go to the prompting harness and its prompts.
+with Forma re-scored on the same cells. The LLMs' links go to the prompting harness and its prompts. To run a new LLM
+with your own API key, see [Evaluating an LLM](docs/evaluating-an-llm.md).
 
 | # | Model | Type | R² ↑ |
 |:-:|---|---|--:|
@@ -188,6 +189,7 @@ proforma20q evaluate my_forecasts.parquet --against baselines \
 | [SUBMISSION.md](SUBMISSION.md) | The forecast file format, and how big a full submission is. |
 | [docs/building.md](docs/building.md) | WRDS access and authentication, build costs, the `--reg-stats` flag that changes your ground truth, the tuple-view id maps, and the task definition files. |
 | [docs/reproducing.md](docs/reproducing.md) | The reference baselines, checking your build with `report-drift`, and reproducing the paper's pooled tables. |
+| [docs/evaluating-an-llm.md](docs/evaluating-an-llm.md) | Running and scoring a new LLM with `proforma20q llm` and your own API key: sampling, costs, reasoning effort, and how it compares with the paper's LLM column. |
 | [docs/data-and-licensing.md](docs/data-and-licensing.md) | Why code and data are licensed separately, every released artifact with its md5, the calibration series, and the dollar-space forecasts. |
 | [docs/release_documentation.pdf](docs/release_documentation.pdf) | Full technical documentation: **A** data pipeline, **B** model and competitor specifications, **C** the LLM protocol and prompts. |
 | [AGENTS.md](AGENTS.md) | Rules for running the benchmark unattended. |

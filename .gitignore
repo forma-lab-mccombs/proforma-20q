@@ -11,6 +11,8 @@ results/
 *.parquet
 *.csv
 *.npy
+# LLM-track response archives log prompts that carry firm values.
+*.jsonl
 
 # ...except the tiny SYNTHETIC example artifacts, which are safe to commit.
 !examples/*.parquet

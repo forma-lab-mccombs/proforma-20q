@@ -157,6 +157,12 @@ When checking exit status in a shell, **do not read `$?` after a pipeline** —
 (`git add -f`) for WRDS-derived content. Committing derived data is a licence
 violation, not a style issue.
 
+The LLM track writes Compustat-derived content too: the `llm sample` CSVs (firm
+ids and origins), `responses.jsonl` (the prompts carry firm values), dry-run
+requests and LLM forecast parquets. They default to `results/llm/`; keep them
+there or in scratch. `proforma20q llm run` without `--dry-run` spends the
+user's API credit: run it only when asked to.
+
 ## 7. Scratch work goes outside the repository
 
 Write intermediate panels, logs, and experiments outside the clone. Do not add

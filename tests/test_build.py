@@ -103,7 +103,7 @@ def test_short_history_firm_does_not_crash_build(tmp_path):
     build. The old shift `raw_vals[:n-lag]` trimmed from the wrong end once the lag
     exceeded a firm's history (n-lag < 0), raising a broadcast error during panel
     construction; the pandas-`shift` port fixes it. Late-entry firms hit this in
-    the real R13 test split. (Deep-lag values are later imputed, so this is a
+    the real paper-submission-build test split. (Deep-lag values are later imputed, so this is a
     crash-regression guard, not a NaN assertion.)"""
     raw = synthetic_raw()
     short = "00007"
@@ -428,11 +428,11 @@ def test_id_maps_preserve_zero_padded_gvkeys(tmp_path):
 
 
 # --------------------------------------------------------------------------- #
-# R14: asinh-k kurtosis target (Forma #285) and the untrimmed raw panel (#286)
+# Camera-ready build: asinh-k kurtosis target (Forma #285) and the untrimmed raw panel (#286)
 # --------------------------------------------------------------------------- #
 def test_calculate_k_targets_total_kurtosis():
     """pandas' kurtosis() is EXCESS kurtosis. The target is TOTAL kurtosis, so
-    6.0 must reproduce the pre-R14 selection (excess compared against 3.0) and
+    6.0 must reproduce the pre-camera-ready selection (excess compared against 3.0) and
     3.0 must pick a k whose transform is the closer to Gaussian tails."""
     import numpy as np
     import pandas as pd
@@ -443,7 +443,7 @@ def test_calculate_k_targets_total_kurtosis():
     rng = np.random.default_rng(0)
     vals = pd.Series(rng.standard_t(2.5, 20_000) * 50.0)
 
-    def legacy(v):  # the R13 implementation, verbatim
+    def legacy(v):  # the paper-submission-build implementation, verbatim
         best_k, best_diff = 1.0, float("inf")
         for k in np.logspace(-2, 3, num=250):
             kurt = pd.Series(transform(v, k)).kurtosis()
@@ -473,8 +473,8 @@ def test_k_target_is_read_from_the_task_definition_and_validated():
             k_target_total_kurtosis({"k_target_total_kurtosis": bad})
 
 
-def test_build_refuses_the_pre_r14_crsp_trimmed_panel(tmp_path):
-    """A panel carrying `permno` is the R13 link-window-trimmed panel: a
+def test_build_refuses_the_pre_camera_ready_crsp_trimmed_panel(tmp_path):
+    """A panel carrying `permno` is the pre-camera-ready link-window-trimmed panel: a
     different universe that would still look canonical, so it is refused."""
     import pytest
 

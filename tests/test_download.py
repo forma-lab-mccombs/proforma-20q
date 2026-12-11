@@ -131,7 +131,7 @@ def test_download_projects_columns_and_chunks_by_year(tmp_path):
     assert set(panel["gvkey"]) == {"001000", "001001"}
     assert out.name == RAW_PANEL_NAME == "compustat_fundq.parquet"
     assert "sich" in panel.columns and panel["sich"].notna().all()
-    # R14: no CRSP step. Nothing is attached from, or trimmed by, a link table.
+    # Camera-ready build: no CRSP step. Nothing is attached from, or trimmed by, a link table.
     assert not {"permno", "permco", "jdate"} & set(panel.columns)
     assert not any("crsp" in q.lower() or "ccm" in q.lower() for q in db.queries)
     cached = sorted(p.name for p in (tmp_path / "raw_chunks").glob("*.parquet"))

@@ -50,7 +50,12 @@ wrds = ["wrds"]
 # scripts/download_artifacts.py). `validate` and `evaluate` against examples/
 # are credential-free and never import it -- see docs/data-and-licensing.md.
 data = ["huggingface_hub>=0.23"]
-dev = ["pytest>=7", "pyarrow", "huggingface_hub>=0.23"]
+# The LLM track (`proforma20q llm run`): the Anthropic SDK for sync Claude calls
+# and httpx for the native batch APIs and OpenAI. Sampling, prompt rendering,
+# parsing and scoring need neither; both are imported lazily. anthropic>=0.47:
+# the first SDK release with extended-thinking stream events (thinking_delta).
+llm = ["anthropic>=0.47", "httpx>=0.27"]
+dev = ["pytest>=7", "pyarrow", "huggingface_hub>=0.23", "httpx>=0.27"]
 
 [project.scripts]
 proforma20q = "proforma20q.cli:main"
@@ -70,7 +75,9 @@ where = ["src"]
 # No reference/*.parquet: the canonical regularization statistics are
 # Compustat-derived and are fetched from a gated repository, not packaged. The
 # reference/*.csv id maps are item names and integer orderings only.
-proforma20q = ["configs/*.yaml", "configs/*.json", "checksums.json", "reference/*.csv"]
+# llm/prompts/*.txt: the two LLM prompt arms, byte-exact (md5-pinned).
+proforma20q = ["configs/*.yaml", "configs/*.json", "checksums.json", "reference/*.csv",
+               "llm/prompts/*.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
