@@ -24,6 +24,7 @@ normalized on read.
 """
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -61,6 +62,40 @@ ALIASES = {
 
 class SubmissionError(ValueError):
     """Raised when a forecast file does not conform to the submission schema."""
+
+
+# A gvkey is a string of up to six digits ("001045"). The evaluator joins on its
+# integer value, so an id that is not one -- the literal "nan" a stringified
+# missing value leaves behind, a ticker, "1045.0" -- matches no truth row.
+_GVKEY_RE = re.compile(r"[0-9]{1,6}\Z")
+_N_ID_EXAMPLES = 5
+
+
+def non_gvkey_firm_ids(firm: pd.Series) -> tuple[int, list[str]]:
+    """``(n_rows, distinct examples)`` of string firm ids that are not gvkey-shaped.
+
+    Costs one factorization of the column (none if it is categorical); the shape
+    test itself runs over the distinct ids only. Non-string ids are not counted
+    here -- :func:`validate_forecast` already rejects those outright.
+    """
+    if isinstance(firm.dtype, pd.CategoricalDtype):
+        codes, uniq = firm.cat.codes.to_numpy(), firm.cat.categories
+    else:
+        codes, uniq = pd.factorize(firm)
+    bad = np.fromiter((isinstance(u, str) and _GVKEY_RE.match(u) is None for u in uniq),
+                      dtype=bool, count=len(uniq))
+    if not bad.any():
+        return 0, []
+    counts = np.bincount(codes[codes >= 0], minlength=len(uniq))
+    seen = np.flatnonzero(bad & (counts > 0))
+    return int(counts[seen].sum()), [str(uniq[i]) for i in seen[:_N_ID_EXAMPLES]]
+
+
+def _non_gvkey_warning(n_bad: int, n_rows: int, examples: list[str]) -> str:
+    shown = ", ".join(repr(x) for x in examples[:_N_ID_EXAMPLES])
+    return (f"{n_bad:,} of {n_rows:,} rows ({n_bad / n_rows:.1%}) have a {FIRM_COL} id "
+            f"that is not gvkey-shaped (a string of up to six digits, e.g. '001045'): "
+            f"{shown}. They match no truth row, so `evaluate` drops them")
 
 
 def normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
@@ -189,6 +224,11 @@ def forecast_warnings(df: pd.DataFrame) -> list[str]:
     file invalid -- partial coverage is explicitly allowed.
     """
     warnings: list[str] = []
+    df = normalize_columns(df)
+    if FIRM_COL in df.columns and len(df):
+        n_bad_id, examples = non_gvkey_firm_ids(df[FIRM_COL])
+        if n_bad_id:
+            warnings.append(_non_gvkey_warning(n_bad_id, len(df), examples))
     if PREDICTION_COL not in df.columns:
         return warnings
     arr = pd.to_numeric(df[PREDICTION_COL], errors="coerce").to_numpy(
@@ -265,9 +305,15 @@ def scan_forecast_file(path) -> tuple[list[str], int, list[str]]:
     n_nonfinite = 0
     worst = 0.0
     n_out_of_range = 0
+    n_bad_id = 0
+    bad_ids: list[str] = []
     for i, group in enumerate(pf.iter_row_groups()):
         group = normalize_columns(group)
         n_rows += len(group)
+        if FIRM_COL in group.columns:
+            n, examples = non_gvkey_firm_ids(group[FIRM_COL])
+            n_bad_id += n
+            bad_ids.extend(x for x in examples if x not in bad_ids)
         found = validate_forecast(group, strict=False, check_all_null=False)
         for p in found:
             msg = f"row-group {i}: {p}"
@@ -292,6 +338,8 @@ def scan_forecast_file(path) -> tuple[list[str], int, list[str]]:
             f"{n_nonfinite:,} of {n_rows:,} predictions ({n_nonfinite / n_rows:.1%}) are "
             "non-finite; they drop out of the common sample, shrinking it for every "
             "model scored alongside yours")
+    if n_bad_id:
+        warnings.append(_non_gvkey_warning(n_bad_id, n_rows, bad_ids))
     if worst > _MAX_ABS_Z * _OUT_OF_RANGE_FACTOR:
         warnings.append(
             f"predictions reach |{worst:.4g}|, far outside the regularized range "

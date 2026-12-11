@@ -38,6 +38,7 @@ import pandas as pd
 from .schema import (
     FIRM_COL,
     HORIZON_COL,
+    KEY_COLS,
     ORIGIN_COL,
     PREDICTION_COL,
     SIGMA_COL,
@@ -51,13 +52,25 @@ _HORIZON_RE = re.compile(r"(.+)_t(\d+)$")
 
 def canon_firm_ids(s: pd.Series) -> pd.Series:
     """Canonicalize firm ids so int and zero-padded-string encodings of the same
-    numeric universe match. Cast to nullable Int64 only when lossless for the
-    whole series; genuinely non-numeric ids pass through unchanged.
+    numeric universe match.
+
+    The conversion is **per value**. A series whose every id is a whole number
+    comes back as nullable ``Int64`` (the canonical case, unchanged). Otherwise
+    each whole-number id still becomes an integer and only the ids that are not
+    one (``"nan"``, ``"ABC"``, ``"1.5"``) pass through as they are, in an object
+    series. It used to be all-or-nothing for the series: one bad id left every
+    id in its row group as a string, none of which matched the truth's integer
+    ids, so a single ``"nan"`` silently dropped a whole row group from scoring.
     """
     num = pd.to_numeric(s, errors="coerce")
-    if num.notna().sum() == s.notna().sum():
+    vals = num.to_numpy(dtype=np.float64, na_value=np.nan)
+    with np.errstate(invalid="ignore"):
+        whole = np.isfinite(vals) & (vals == np.floor(vals)) & (np.abs(vals) < 2.0 ** 62)
+    if int(whole.sum()) == int(s.notna().sum()):
         return num.astype("Int64")
-    return s
+    out = s.to_numpy(dtype=object, copy=True)
+    out[whole] = vals[whole].astype(np.int64).tolist()
+    return pd.Series(out, index=s.index, name=s.name, dtype=object)
 
 
 def canon_origin(s: pd.Series) -> pd.Series:
@@ -141,7 +154,15 @@ class TruthGrid:
         # when absent), matching Categorical.codes but without the pandas 3.x
         # "values not in categories" deprecation warning (off-grid keys are
         # expected here). Requires ``categories`` to be unique, which it is.
-        mapped = categories.get_indexer(canon(pd.Series(uniq))).astype(np.int64)
+        canon_uniq = canon(pd.Series(uniq))
+        if (canon_uniq.dtype == object) != (categories.dtype == object):
+            # One side holds an id that is not a whole number, so it came back
+            # per-value canonicalized in an object series (see canon_firm_ids)
+            # while the other is all-integer. Look up as objects on both sides
+            # so the integer ids still find each other.
+            categories = categories.astype(object)
+            canon_uniq = canon_uniq.astype(object)
+        mapped = categories.get_indexer(canon_uniq).astype(np.int64)
         out = np.full(len(codes), -1, dtype=np.int64)
         pos = codes >= 0
         out[pos] = mapped[codes[pos]]
@@ -154,6 +175,12 @@ class TruthGrid:
         grid (unknown firm/origin, unknown target, out-of-range horizon) are
         invalid -- exactly the rows an inner join would drop.
         """
+        row_id, valid, _why = self._map_forecast_rows(chunk)
+        return row_id, valid
+
+    def _map_forecast_rows(self, chunk: pd.DataFrame):
+        """:meth:`map_forecast_rows` plus, per reason a row can be off-grid, the
+        bool mask of rows it applies to (a row can have more than one)."""
         fcodes = self._canon_codes(chunk[FIRM_COL], canon_firm_ids, self._firm_uniques)
         qcodes = self._canon_codes(chunk[ORIGIN_COL], canon_origin, self._q_uniques)
         tcodes = self._targets_idx.get_indexer(chunk[TARGET_COL]).astype(np.int64)
@@ -169,7 +196,14 @@ class TruthGrid:
 
         valid = (wide_row >= 0) & (tcodes >= 0) & (h_idx >= 0)
         row_id = np.where(valid, (tcodes * self.n_h + h_idx) * self.n_wide + wide_row, -1)
-        return row_id, valid
+        why = {
+            "firm not in the truth file": fcodes < 0,
+            "origin quarter not in the truth file": qcodes < 0,
+            "(firm, origin) is not a truth row": key_ok & (wide_row < 0),
+            "target not in the truth file": tcodes < 0,
+            "horizon not in the truth file": h_idx < 0,
+        }
+        return row_id, valid, why
 
     def actual_for_block(self, block_id: int) -> np.ndarray | None:
         """float64 view of the actual column for ``block_id = target_id*n_h + h_idx``."""
@@ -192,6 +226,65 @@ class TruthGrid:
                 yield target, int(h), slice(start, start + self.n_wide), act, baseline
 
 
+N_UNMATCHED_EXAMPLES = 5
+
+
+class _RowDiagnostics:
+    """Counts of the forecast rows that cannot be scored, and why.
+
+    Rows whose key is off the truth grid, and rows whose prediction is not
+    finite, never reach a metric. Neither is an error -- partial coverage is
+    allowed -- but both used to vanish without a word, so they are counted here
+    and reported by ``evaluate``. Cheap: boolean sums over arrays the mapping
+    already built, plus the first few offending keys.
+    """
+
+    def __init__(self):
+        self.n_unmatched = 0
+        self.n_nonfinite = 0
+        self.reasons: dict[str, int] = {}
+        self.examples: list[dict] = []
+
+    def update(self, chunk: pd.DataFrame, valid: np.ndarray, why: dict,
+               pred: np.ndarray) -> None:
+        self.n_nonfinite += int((~np.isfinite(pred)).sum())
+        n_bad = int((~valid).sum())
+        if not n_bad:
+            return
+        self.n_unmatched += n_bad
+        for reason, rows in why.items():
+            n = int(rows.sum())
+            if n:
+                self.reasons[reason] = self.reasons.get(reason, 0) + n
+        room = N_UNMATCHED_EXAMPLES - len(self.examples)
+        if room > 0:
+            idx = np.flatnonzero(~valid)[:room]
+            for rec in chunk.iloc[idx][KEY_COLS].to_dict("records"):
+                self.examples.append({k: _show_key(k, v) for k, v in rec.items()})
+
+    def meta(self) -> dict:
+        return {
+            "n_nonfinite_prediction": self.n_nonfinite,
+            "unmatched_reasons": dict(self.reasons),
+            "unmatched_examples": list(self.examples),
+        }
+
+
+def _show_key(col: str, value):
+    """A key value as it should read in a message (origin as its quarter)."""
+    if col == ORIGIN_COL:
+        try:
+            return str(pd.Period(value, freq="Q")) if not pd.isna(value) else "NaT"
+        except Exception:  # noqa: BLE001 - a message helper must never raise
+            return str(value)
+    if col == HORIZON_COL:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return str(value)
+    return str(value)
+
+
 class _ResidualAccumulator:
     """Scatters forecast chunks into the dense residual / sigma arrays.
 
@@ -207,17 +300,20 @@ class _ResidualAccumulator:
         self.sigma = np.full(grid.n_cells, np.nan, dtype=np.float32) if has_sigma else None
         self.seen = np.zeros(grid.n_cells, dtype=bool)
         self.n_rows = self.n_unmatched = self.n_dup = 0
+        self.diag = _RowDiagnostics()
 
     def add(self, chunk: pd.DataFrame) -> None:
         grid = self.grid
         self.n_rows += len(chunk)
-        row_id, valid = grid.map_forecast_rows(chunk)
+        row_id, valid, why = grid._map_forecast_rows(chunk)
         self.n_unmatched += int((~valid).sum())
+        pred = pd.to_numeric(chunk[PREDICTION_COL], errors="coerce").to_numpy(np.float64)
+        self.diag.update(chunk, valid, why, pred)
         if not valid.any():
             return
 
         rid = row_id[valid]
-        pred = pd.to_numeric(chunk[PREDICTION_COL], errors="coerce").to_numpy(np.float64)[valid]
+        pred = pred[valid]
         sig = None
         if self.sigma is not None and SIGMA_COL in chunk.columns:
             sig = pd.to_numeric(chunk[SIGMA_COL], errors="coerce").to_numpy(np.float64)[valid]
@@ -259,6 +355,7 @@ class _ResidualAccumulator:
                 "n_duplicate": self.n_dup,
                 "n_finite_residual": int(np.isfinite(self.residual).sum()),
                 "has_sigma": self.sigma is not None,
+                **self.diag.meta(),
             },
         }
 
@@ -327,14 +424,17 @@ def build_residual(forecast_df: pd.DataFrame, grid: TruthGrid) -> dict:
     has_sigma = SIGMA_COL in forecast_df.columns
     sigma_arr = np.full(grid.n_cells, np.nan, dtype=np.float32) if has_sigma else None
 
-    row_id, valid = grid.map_forecast_rows(forecast_df)
+    row_id, valid, why = grid._map_forecast_rows(forecast_df)
     n_rows = len(forecast_df)
     n_unmatched = int((~valid).sum())
     n_dup = 0
+    pred_all = pd.to_numeric(forecast_df[PREDICTION_COL], errors="coerce").to_numpy(np.float64)
+    diag = _RowDiagnostics()
+    diag.update(forecast_df, valid, why, pred_all)
 
     if valid.any():
         rid = row_id[valid]
-        pred = pd.to_numeric(forecast_df[PREDICTION_COL], errors="coerce").to_numpy(np.float64)[valid]
+        pred = pred_all[valid]
         sig = (pd.to_numeric(forecast_df[SIGMA_COL], errors="coerce").to_numpy(np.float64)[valid]
                if has_sigma else None)
 
@@ -368,5 +468,6 @@ def build_residual(forecast_df: pd.DataFrame, grid: TruthGrid) -> dict:
         "n_duplicate": n_dup,
         "n_finite_residual": int(np.isfinite(residual).sum()),
         "has_sigma": has_sigma,
+        **diag.meta(),
     }
     return {"residual": residual, "sigma": sigma_arr, "meta": meta}
