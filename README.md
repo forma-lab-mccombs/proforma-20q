@@ -13,7 +13,8 @@ public repository holding the model and its training code — see
 **The task in brief**
 
 - **Universe.** Compustat Fundamentals Quarterly (`comp.fundq`), 1970–2024,
-  financial firms (SIC 6000–6999) excluded.
+  financial firms (SIC 6000–6999) excluded. Latest-vintage data, not
+  point-in-time: restated values replace the originally reported ones.
 - **Targets.** All **78 `pf_full` statement items** — income statement, balance
   sheet and cash-flow statement — forecast **jointly** at **h = 1..20** quarters.
   No firm identifiers as features.
@@ -22,7 +23,8 @@ public repository holding the model and its training code — see
   levels + 8 year-over-year changes per item, plus FF48 industry dummies) and a
   **tuple** `(account, quarter, value)` sparse form. The build writes both.
 - **Space.** Each item is scaled by a firm-size proxy, passed through `asinh`,
-  z-scored and clamped to `|z| ≤ 6`; forecasting and scoring both happen there.
+  z-scored with that item's mean and SD for the quarter, and clamped to
+  `|z| ≤ 6`; forecasting and scoring both happen there.
 - **Scoring.** Change-space R² (headline), MAE/MSE, and NLL/CRPS/calibration for
   forecasts that carry a `sigma` — always on a common sample shared by every
   model compared.
@@ -113,8 +115,8 @@ MAE is scored on a median forecast, or on the LLM's answer as given.
 ### 1. Install
 
 ```bash
-# from the root of a clone of this repository (Python 3.10+):
-pip install -e '.[wrds,data,dev]'   # scoring, baselines, WRDS client, Hugging Face downloads, tests
+git clone https://github.com/forma-lab-mccombs/proforma-20q && cd proforma-20q
+pip install -e '.[wrds,data,dev]'   # Python 3.10+: scoring, baselines, WRDS client, Hugging Face downloads, tests
 ```
 
 Without extras, `pip install -e .` is enough to validate files and score
@@ -132,6 +134,11 @@ You need a **WRDS account** with **Compustat Fundamentals Quarterly** and
 > [Authenticate to WRDS](docs/building.md#authenticate-to-wrds) before the first
 > run. Driving this repo from a script or agent? Read [AGENTS.md](AGENTS.md).
 
+The default `build` and `report-drift` also fetch gated files from Hugging Face.
+Before the first build, run `hf auth login` (or set `HF_TOKEN`) and accept the
+terms on the model repo [`forma-lab-mccombs/forma`](https://huggingface.co/forma-lab-mccombs/forma)
+and the dataset repo [`forma-lab-mccombs/proforma-20q-artifacts`](https://huggingface.co/datasets/forma-lab-mccombs/proforma-20q-artifacts).
+
 ### 3. Build the data
 
 ```bash
@@ -142,8 +149,9 @@ proforma20q report-drift                          # PASS/FAIL against the canoni
 The build prints an md5 `mismatch` for every artifact. **That is expected**:
 Compustat is revised, so a fresh pull is never bit-identical. `report-drift` is
 the check with a real verdict. Outputs land in `data/processed/`; the tabular
-test file doubles as the ground truth. Costs, flags and pitfalls:
-[docs/building.md](docs/building.md).
+test file doubles as the ground truth. With less than ~32 GB of RAM, build the
+two views in separate runs ([how](docs/building.md#on-a-machine-with-less-memory)).
+Costs, flags and pitfalls: [docs/building.md](docs/building.md).
 
 ### 4. Run the baselines and score your model
 
@@ -158,8 +166,10 @@ proforma20q validate my_forecasts.parquet         # see SUBMISSION.md for the fo
 proforma20q evaluate my_forecasts.parquet --against baselines --out results/metrics
 ```
 
-To score on the paper's fixed **Full** sample (the leaderboard's sample), fetch
-the mask once from the gated Hugging Face dataset and pass it to `evaluate`:
+Without a mask, `evaluate` scores the models' own common sample and says that
+the result is not comparable with the leaderboard. To score on the paper's fixed
+**Full** sample (the leaderboard's sample), fetch the mask and its row index once
+from the gated Hugging Face dataset and pass both to `evaluate`:
 
 ```bash
 python scripts/download_artifacts.py --out data/artifacts \
@@ -172,13 +182,16 @@ proforma20q evaluate my_forecasts.parquet --against baselines \
 `elasticnet` and `linear` baselines take hours and need memory planning; see
 [Reference baselines](docs/reproducing.md#reference-baselines).
 
-### Without credentials
+### What needs which access
 
-- **No account, no network:** the test suite, `validate`, and
+- **Nothing:** the test suite, `validate`, and
   `evaluate examples/example_forecast.parquet --truth examples/example_truth.parquet`.
-- **A free Hugging Face account** (automatic gate): the released forecasts and
-  the Full-sample mask.
-- **WRDS required:** `build`, `report-drift`, and any real score.
+- **A Hugging Face account with the gates accepted:** downloading the gated
+  artifacts. Using the dataset repo's files (the Full-sample mask and row index,
+  the released forecasts, the drift statistics) also requires your own Compustat
+  licence under their [licence](docs/data-and-licensing.md#what-the-licences-require).
+- **WRDS and Hugging Face:** `build` (the default `--reg-stats canonical`),
+  `report-drift`, and any real score, which needs your build as the ground truth.
 
 ---
 
@@ -186,11 +199,12 @@ proforma20q evaluate my_forecasts.parquet --against baselines \
 
 | | |
 |---|---|
-| [SUBMISSION.md](SUBMISSION.md) | The forecast file format, and how big a full submission is. |
+| [SUBMISSION.md](SUBMISSION.md) | The forecast file format, how big a full submission is, reading the `evaluate` output, and how to submit. |
+| [docs/dollar-forecasts.md](docs/dollar-forecasts.md) | Submitting a model that forecasts in dollars: the conversion rule, the helper, and the mistakes that score silently. |
 | [docs/building.md](docs/building.md) | WRDS access and authentication, build costs, the `--reg-stats` flag that changes your ground truth, the tuple-view id maps, and the task definition files. |
 | [docs/reproducing.md](docs/reproducing.md) | The reference baselines, checking your build with `report-drift`, and reproducing the paper's pooled tables. |
-| [docs/evaluating-an-llm.md](docs/evaluating-an-llm.md) | Running and scoring a new LLM with `proforma20q llm` and your own API key: sampling, costs, reasoning effort, and how it compares with the paper's LLM column. |
-| [docs/data-and-licensing.md](docs/data-and-licensing.md) | Why code and data are licensed separately, every released artifact with its md5, the calibration series, and the dollar-space forecasts. |
+| [docs/evaluating-an-llm.md](docs/evaluating-an-llm.md) | Running and scoring a new LLM with `proforma20q llm` and your own API key: sampling, costs, reasoning effort, and how new entries enter the LLM track. |
+| [docs/data-and-licensing.md](docs/data-and-licensing.md) | Why code and data are licensed separately, what the data licences require, every released artifact with its md5, the calibration series, and the dollar-space forecasts. |
 | [docs/release_documentation.pdf](docs/release_documentation.pdf) | Full technical documentation: **A** data pipeline, **B** model and competitor specifications, **C** the LLM protocol and prompts. |
 | [AGENTS.md](AGENTS.md) | Rules for running the benchmark unattended. |
 
@@ -200,9 +214,9 @@ Code is **Apache-2.0** ([LICENSE](LICENSE), [NOTICE](NOTICE)). This repository
 holds code, configs and file digests only: **no Compustat-derived data is
 distributed here.** The derived artifacts (regularization statistics, sample
 mask, released forecasts) come from gated Hugging Face repositories under the
-Forma Non-Commercial Research Licence — see
-[docs/data-and-licensing.md](docs/data-and-licensing.md). Your WRDS/Compustat
-licence is your own responsibility. The FF48 industry classification derives
+Forma Non-Commercial Research Licence: non-commercial research use only, with
+attribution — see [docs/data-and-licensing.md](docs/data-and-licensing.md). Your
+WRDS/Compustat licence is your own responsibility. The FF48 industry classification derives
 from the Kenneth R. French Data Library.
 
 If you use ProForma-20Q, please cite it — see [CITATION.cff](CITATION.cff).

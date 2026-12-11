@@ -37,23 +37,26 @@ them.
   the `wrds` client's single-attempt path deliberately, because
   `wrds.Connection.connect()` falls back to prompting and connecting a *second*
   time. Do not replace it with a bare `wrds.Connection(...)`.
-- **Open one connection and reuse it** for multi-step work. Every entry point
-  takes `connection=`:
+- **Prefer one `proforma20q download` call.** It opens one connection, pulls
+  year-by-year over it, and caches each chunk, so an interrupted pull resumes
+  from the cache (one more authentication per re-run, never one per year).
+  `build` needs no WRDS connection once the raw panel exists.
+- **If you must reuse a connection** from Python, `download()` is the only
+  entry point that takes `connection=`. Open the connection with the
+  single-attempt helper, not a bare `wrds.Connection(...)`:
 
   ```python
-  import wrds
-  from proforma20q.download import download
-  db = wrds.Connection(wrds_username=USER)      # authenticate ONCE
+  from proforma20q.download import _connect_once, download
+  db = _connect_once(USER)                      # ONE attempt; raises on failure
   try:
-      download(USER, connection=db)             # chunks internally; one auth
+      download(USER, connection=db)             # chunks internally; no new auth
   finally:
       db.close()
   ```
 
-  `download()` already pulls year-by-year and caches each chunk, so an
-  interrupted pull resumes without re-authenticating. Do **not** write your own
-  per-year loop that calls `download()` without `connection=` — that is 55
-  separate authentications.
+  `_connect_once` is internal (no public equivalent exists yet). Do **not**
+  write your own per-year loop that calls `download()` without `connection=` —
+  that is 55 separate authentications.
 - Never read, log, echo, or copy the contents of the `pgpass` file.
 
 ## 2. Never edit the task definition to make something pass
@@ -76,8 +79,9 @@ a *different* target space, and its numbers are not comparable to any published
 result. Never edit the md5 pins in `checksums.py` or
 `scripts/download_artifacts.py` to make a mismatched download verify.
 
-If checksum verification fails, or `report-drift` FAILs or reports **NOT
-VERIFIED**, **that is a result to report, not a test to fix.** Do not adjust
+If checksum verification fails, or `report-drift` FAILs, reports **NOT
+VERIFIED** (exit 3; a network failure is named in its reason line) or **NOT
+COMPARED** (exit 2), **that is a result to report, not a test to fix.** Do not adjust
 expected values, relax a threshold, or regenerate a pinned artifact to get a
 green run. A benchmark built on an edited
 definition is worse than a failing one, because it looks correct.
@@ -93,12 +97,17 @@ Two specific traps:
   `requirements-lock.txt`). A mismatch there is expected; do not go looking for
   a way to "fix" it.
 
+Likewise, convert dollar forecasts with `proforma20q.usd`
+([docs/dollar-forecasts.md](docs/dollar-forecasts.md)), never with a
+hand-written transform: a wrong conversion validates and scores without error.
+
 ## 3. Resource preconditions — check before launching, not after
 
-Measured on the canonical 1970–2024 panel on a 64 GB workstation, with two
-exceptions. The download was timed on an earlier pull of a slightly smaller
-universe. The linear-family timings come from a train split ~15% smaller than
-the canonical one, so expect them to run somewhat longer:
+Measured on the [camera-ready build](docs/reproducing.md#camera-ready-and-paper-submission-builds)
+(the canonical 1970–2024 panel) on a 64 GB workstation, with two exceptions
+taken on the paper-submission build: the download, and the linear-family
+timings, whose train split was ~15% smaller than the canonical one, so expect
+them to run somewhat longer:
 
 | step | wall | peak RSS |
 |---|---|---|
@@ -143,9 +152,10 @@ separately (`--which tabular`, then `--which tuple`).
 
 | code | meaning |
 |---|---|
-| `0` | success (for `report-drift`: PASS) |
-| `1` | authentication failure; invalid forecast file; common-sample invariant violated; **drift beyond threshold** |
-| `2` | precondition missing (no build present, no raw panel, unreadable forecast) |
+| `0` | success (for `report-drift`: PASS, for the views that were built) |
+| `1` | authentication failure; invalid forecast file (`validate`); common-sample invariant violated or an empty scored sample (`evaluate`); `report-drift` **FAIL**: drift beyond a threshold, an artifact missing from a view that was built, a view whose build did not finish (`incomplete`), or an id-map mismatch |
+| `2` | precondition missing: no build present, no raw panel, canonical statistics unobtainable (network, HTTP error, gate, or a local file that fails the pin), `--reg-stats <path>` not found; `report-drift` **NOT COMPARED** (nothing to compare); for `evaluate`, a missing or unreadable forecast, a missing `--sample-mask`/`--grid-rows` file or a mask that cannot be applied, a `.npy` mask without `--grid-rows`/`--mask-is-grid-aligned`, or a forecast whose name collides with a baseline or another forecast |
+| `3` | `report-drift` **NOT VERIFIED**: the canonical statistics could not be fetched or do not apply to this build |
 
 When checking exit status in a shell, **do not read `$?` after a pipeline** —
 `cmd | tail` reports `tail`'s status. Redirect to a file, or use
@@ -191,9 +201,13 @@ State:
 
 - the exact commands run and their exit codes;
 - for any build: row counts per split, which reg-stats space was used
-  (`--reg-stats canonical` vs `estimate` — they are different ground truths),
+  (`--reg-stats canonical` vs `estimate` — they are different ground truths;
+  read it from the `target space :` line `report-drift` prints, or from
+  `build_provenance__<suffix>.json`, not from memory of the command line),
   and the `report-drift` verdict;
-- for any score: `n_complete` and whether the common-sample invariant held;
+- for any score: `n_complete`, the `Scored sample:` line (which sample was
+  scored), each model's coverage line and the model that binds the common
+  sample, any `*** WARNING` lines, and whether the common-sample invariant held;
 - **anything you could not verify**, explicitly.
 
 Coverage numbers are load-bearing: `evaluate` scores on the strict intersection

@@ -60,7 +60,7 @@ Put your forecasts in a long frame, one row per cell:
 
 | column | meaning |
 |---|---|
-| `firm` | gvkey string, as in the truth file (`"001045"`) |
+| `firm` | gvkey string, as in the truth file (a placeholder: `"000123"`) |
 | `target` | one of the 78 items |
 | `origin` | the last quarter observed before forecasting: a quarter-end timestamp, a date string or a `Period[Q]` |
 | `horizon` | 1 to 20, in calendar quarters after the origin |
@@ -71,7 +71,7 @@ import pandas as pd
 from proforma20q import usd_to_submission
 
 dollars = pd.DataFrame({
-    "firm":            ["001045", "001045", "001045"],
+    "firm":            ["000123", "000123", "000123"],
     "target":          ["revtq",  "revtq",  "niq"],
     "origin":          pd.Timestamp("2011-12-31"),
     "horizon":         [1, 2, 1],
@@ -151,7 +151,12 @@ values look wrong for the firm's size:
 - more than half of the nonzero forecasts of an outflow item are negative: the
   sign is probably flipped.
 
-These are coarse. Passing them does not show the conversion is right.
+These are coarse heuristics. Passing them does not show the conversion is
+right. In particular, the units check compares values with the firm's size, so
+it can miss a thousands-for-millions error in a small item: an item smaller
+than 3% of the firm's size stays under the 30× threshold even when multiplied
+by 1,000 (and the share rules let a minority of rows through), so a file whose large items are right but whose small
+ones are in thousands passes without a warning.
 
 ### Check the rule against your own build
 
@@ -234,12 +239,20 @@ Each of these produces a file that validates and scores without an error.
     reported at the origin, and only for firm-quarters that are origins of the
     build. Forecasts elsewhere are ignored, not penalized.
 
-For the probabilistic track, `sigma` has to be a standard deviation in the
-regularized space. A dollar standard deviation does not convert, because the
-transform is not linear. Convert dollar quantiles instead (the transform is
-monotone, so the 16th and 84th percentiles in dollars map to the 16th and 84th
-in z) and take half the distance between them as `sigma`. The helper refuses a
-`sigma` column so that a dollar one is not passed through by accident.
+The leaderboard ranks point forecasts only for now; quantile and density
+submissions are not accepted yet. If you carry a `sigma` for your own analysis,
+it has to be a standard deviation in the regularized space (for Student-t, the
+scale; see [Density family](../SUBMISSION.md#density-family)). A dollar standard
+deviation does not convert, because the transform is not linear. Convert dollar
+quantiles instead: the transform is monotone, so the 16th and 84th percentiles
+in dollars map to the 16th and 84th in z. Half the distance between them is the
+standard deviation **only if the predictive distribution in z is Gaussian**,
+the family `evaluate` assumes when there is no `.nll.json` sidecar. For Laplace
+or Student-t that half-distance is not the parameter the evaluator reads, so
+derive `sigma` from that family's own quantiles instead. Where the clamp at ±6
+collapses both quantiles to the same value, the half-distance is 0, which
+`write_forecast` rejects (`sigma` must be > 0). The helper refuses a `sigma`
+column so that a dollar one is not passed through by accident.
 
 ## Where the conventions come from
 
@@ -249,7 +262,7 @@ in z) and take half the distance between them as `sigma`. The helper refuses a
 | Size proxy | `task.yaml` `scaling`; `build.py` `compute_scale` |
 | `k`, `mu`, `sigma` | `build.py` `create_regularization_stats`; estimated on the training years only for `k`, per quarter for `mu` and `sigma` |
 | Calendar-quarter grid | `build.py` `prepare_panel` |
-| Year-to-date items and their de-cumulation | `configs/ytd_features.yaml`; `build.py` `convert_ytd_to_quarterly` |
+| Year-to-date items and their de-cumulation | [`src/proforma20q/configs/ytd_features.yaml`](../src/proforma20q/configs/ytd_features.yaml); `build.py` `convert_ytd_to_quarterly` |
 | Computed items | `build.py` `_computed_definitions`, `add_computed_features` |
 | Signs, and the identities that link the items | the glossary in [`prompts/llm_benchmark_v8_system.txt`](prompts/llm_benchmark_v8_system.txt) (the sign column of each row); `llm/identities.py` `derive_all` |
 | Dollar truth panel | `scripts/build_usd_truth.py`; [data-and-licensing.md](data-and-licensing.md#dollar-space-forecasts-and-the-truth-panel-they-merge-against) |

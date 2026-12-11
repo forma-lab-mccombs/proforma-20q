@@ -17,14 +17,33 @@ access below.
 | WRDS account | all data access, via the [`wrds`](https://pypi.org/project/wrds/) client | **yes** |
 | Compustat Fundamentals Quarterly (`comp.fundq`) | the 78 statement items | **yes** |
 | Compustat `comp.co_industry` | SIC/NAICS → FF48 industry dummies, and the financial-sector exclusion | **yes** |
+| Hugging Face account, with the terms accepted on [`forma-lab-mccombs/forma`](https://huggingface.co/forma-lab-mccombs/forma) and [`forma-lab-mccombs/proforma-20q-artifacts`](https://huggingface.co/datasets/forma-lab-mccombs/proforma-20q-artifacts) | the canonical regularization statistics (`build`), the drift statistics (`report-drift`), the Full-sample mask | **yes**, for the default `build` and for `report-drift` |
 
 No CRSP entitlement is needed (see [No CRSP link filter](#no-crsp-link-filter)).
+The licence terms of the gated files are summarized in
+[What the licences require](data-and-licensing.md#what-the-licences-require).
+
+**The panel is latest-vintage, not point-in-time.** `comp.fundq` holds each
+firm-quarter as Compustat currently records it, so restated values replace the
+ones originally reported, both in the history a model sees and in the truth it
+is scored against. A pull made later is a later vintage
+([how much that moves](reproducing.md#reproducing-the-canonical-build)).
 
 ## Authenticate to WRDS
 
 Do this first, and verify it, before running anything else.
 
-**1. Install the client:** `pip install -e '.[wrds]'`
+**1. Install the clients:** `pip install -e '.[wrds,data]'`. The `data` extra
+is the Hugging Face client; the default build needs it after the download.
+
+**Check Hugging Face access first.** `build` downloads from WRDS (a Duo push
+and about an hour) before it fetches the gated statistics, so a closed gate
+found afterwards costs you that hour. Log in (`hf auth login`, or set
+`HF_TOKEN`), accept the terms on both repositories, and check:
+
+```bash
+python -c "from huggingface_hub import HfApi; a = HfApi(); a.auth_check('forma-lab-mccombs/forma'); a.auth_check('forma-lab-mccombs/proforma-20q-artifacts', repo_type='dataset'); print('Hugging Face access OK')"
+```
 
 **2. Create a `pgpass` file** so the build is non-interactive. The path is
 platform-specific — the POSIX one is not the only one:
@@ -56,11 +75,12 @@ may send a **Duo push to your phone that you must approve**.
 retries. If you are driving this repo programmatically, read
 [AGENTS.md](../AGENTS.md) first.
 
-**4. Verify once:**
-
-```bash
-python -c "import wrds; db = wrds.Connection(wrds_username='<user>'); print(db.raw_sql('select count(*) from comp.fundq limit 1')); db.close()"
-```
+**4. Let the download be the check.** Do not test the connection with a bare
+`wrds.Connection(...)`: when its first attempt fails, the `wrds` client
+prompts and connects again, which is a second Duo push. `proforma20q download`
+(or `build --wrds-user`) is the first connection; if it fails on
+authentication it exits 1 and tells you so. Stop there and fix the cause
+before running it again.
 
 ## Running the build
 
@@ -78,11 +98,31 @@ is expected — Compustat is revised, so bit-exact equality with the canonical
 snapshot is not achievable ([details](reproducing.md#reproducing-the-canonical-build)). The
 check with a real verdict is the second command: `report-drift` compares
 per-column distribution statistics against the published canonical ones and
-returns PASS/FAIL. (`build --report-drift` runs it in one step.)
+returns PASS/FAIL. (`build --report-drift` runs it in one step.) In the md5
+listing, a view you did not build is shown as `not built`, and a view a build
+call started but did not finish as `incomplete`.
 
 This writes the tabular and tuple artifacts to `data/processed/`. The
 **tabular test file is also the evaluation ground truth** — there is no separate
 truth file.
+
+Next to the artifacts the build writes `build_provenance__<suffix>.json`. It
+records which regularization statistics defined the target space (`canonical`,
+`estimate`, `path` or `in-memory`, plus their md5; `canonical` means the file's
+md5 matches the published pin, whatever the flag said), the package version, a
+UTC timestamp, and the views built. A view whose build call died is listed
+under `views_incomplete` until it is rebuilt. The file holds hashes, names,
+versions and timestamps only, no Compustat values. `report-drift` prints it
+first, as the build's provenance with a `target space :` line:
+
+```
+  this build provenance (build_provenance__<suffix>.json):
+    target space : CANONICAL -- the regularization statistics used (md5 …) match the published pin
+```
+
+Anything other than `CANONICAL` there (`ESTIMATE`, `CUSTOM`, `UNKNOWN` for a
+build made before the sidecar existed) means scores from this build are not
+comparable with published ones.
 
 If you already have the raw panel, skip the download:
 
@@ -109,7 +149,35 @@ Wall times varied by about a third between runs on the same machine (the two
 rows above are separate runs), so treat them as ~20–35 min for a full build.
 Peak memory was stable. The tabular view's wide matrix alone is 1,342,144 × 2,545 float32 (13.7 GB) before
 the three splits (~7.6 GB of parquet) are written. If memory is tight, build the
-two views in separate runs (`--which tabular`, then `--which tuple`).
+two views in separate runs (next section).
+
+### On a machine with less memory
+
+The default build peaks near 29 GB. Each view alone peaks lower (21.2 GB for
+tabular, 19.4 GB for tuple), so build them one after the other into the same
+directory:
+
+```bash
+proforma20q download --wrds-user <your_wrds_user>                       # once; one Duo push
+proforma20q build --raw data/raw/compustat_fundq.parquet --which tabular
+proforma20q report-drift                                                  # judges the tabular view only
+proforma20q build --raw data/raw/compustat_fundq.parquet --which tuple
+proforma20q report-drift                                                  # judges both views
+```
+
+- Between the two runs, `report-drift` reports the tuple view as `not built`,
+  skips it and prints `VERDICT: PASS (tabular view only)` if the tabular view
+  passes. A view never built is skipped; a view whose build call died is
+  `incomplete` and makes the report FAIL (exit 1) until you rebuild it.
+- The tabular view is all you need to train on the tabular features and to
+  score: the tabular test file is the ground truth. Build the tuple view if
+  you train on it or convert [dollar forecasts](dollar-forecasts.md), which
+  read the size proxy from it.
+- The `--which tuple` run does not rewrite `regularization_stats__<suffix>.parquet`
+  if the directory already has one: the tuple view does not use it, and the
+  build's target space is the tabular view's. If the two runs use different
+  `--reg-stats`, the provenance and `report-drift` flag the directory as
+  `MIXED`.
 
 The download pulls **82 of `comp.fundq`'s 648 columns** — the ones the benchmark
 consumes — and does it in one-year chunks by default, cached under
@@ -126,9 +194,20 @@ space**, i.e. the ground truth you are scored against. It is not a tuning knob:
 
 | value | meaning |
 |---|---|
-| `canonical` **(default)** | pin the published statistics (fetched from the gated model repository and md5-verified; see [Code and data are licensed separately](data-and-licensing.md#code-and-data-are-licensed-separately)). Your targets are the leaderboard's targets. |
-| `estimate` | re-estimate `mu`/`sigma`/`k` from *your* panel's train split. A different ground truth — scores are **not comparable** to anything published. |
-| *a path* | pin an explicit `regularization_stats__*.parquet`. |
+| `canonical` **(default)** | pin the published statistics (fetched from the gated model repository and md5-verified; see [Code and data are licensed separately](data-and-licensing.md#code-and-data-are-licensed-separately)). A local copy already in the build directory is md5-checked against the same pin; if it does not match, the build refuses (exit 2). Your targets are the leaderboard's targets. |
+| `estimate` | re-estimate `k`, `mu` and `sigma` from *your* panel. A different ground truth — scores are **not comparable** to anything published. |
+| *a path* | pin an explicit `regularization_stats__*.parquet`. The build hashes it and records in its provenance whether it is the published file. |
+
+**What the statistics are.** `k` is one constant per item, estimated on the
+training years. `mu` and `sigma` are not one pair per item: they are estimated
+per item **and per calendar quarter** from that quarter's cross-section
+(smoothed over the trailing four quarters), so they move every quarter, test
+quarters included. A forecast made at origin `t` is normalized with the `mu` and
+`sigma` of quarter `t` ([dollar-forecasts.md](dollar-forecasts.md#the-rule)).
+The comment in `task.yaml` saying that `mu`/`sigma` are estimated on train only
+is inaccurate: in `build.py` (`create_regularization_stats`) the training
+cutoff applies to `k` alone. The file is part of the benchmark definition, so
+the comment stays as it is.
 
 Building twice from an identical panel and toggling only this flag gave **0.0%
 of target cells identical** and a mean |Δz| of 0.83 in a space clamped to
@@ -172,8 +251,9 @@ industry_id_map__<suffix>.csv
 
 Read them with `proforma20q.build.read_id_maps(processed_dir, suffix)` rather
 than a bare `read_csv`: `firm_id` is a **zero-padded** gvkey, and CSV has no
-types, so a default read turns `"001045"` into the integer `1045` — which then
-matches nothing in the truth file, silently.
+types, so a default read turns `"001045"` into the integer `1045`. A submission
+whose `firm` column holds such integers is rejected by `validate`; write the
+gvkey strings.
 
 **The account map has 79 entries, not 78.** The tuple view carries the size
 deflator `scale` as an account (id **60**, between `revtq` = 59 and

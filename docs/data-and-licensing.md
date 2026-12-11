@@ -46,13 +46,46 @@ the split exists to prevent. Each ships as `LICENSE.md` in its gated repository
 and is what the gate presents for acceptance; the `LICENSE` file here is
 Apache-2.0 and governs the code alone.
 
+### What the licences require
+
+A summary for orientation; the licence texts in the two gated repositories are
+what govern.
+
+- **Non-commercial research use only.** Both variants exclude use by or on
+  behalf of a commercial entity, and use in any commercial product or service,
+  including investment, trading or advisory activity. For commercial licensing,
+  the licence text names UT Discovery to Impact (`ip@discoveries.utexas.edu`).
+- **Your own Compustat licence (dataset repository).** The dataset licence
+  conditions every right on your holding a current Compustat licence, through
+  WRDS or from S&P Global, for as long as you use the files. That covers the
+  Full-sample mask and its row index, the released forecasts and the drift
+  statistics: a Hugging Face account lets you download them, but does not by
+  itself let you use them.
+- **No redistribution.** Do not commit, attach or re-host the gated files.
+  Publishing aggregate results computed with them, such as evaluation metrics,
+  is permitted as long as no firm-level value is disclosed.
+- **Attribution.** Any publication or public presentation of work that uses
+  these files must cite the paper ([`CITATION.cff`](../CITATION.cff)) and state
+  that Forma outputs were used. A leaderboard score computed on the Full-sample
+  mask uses them.
+
+### Getting access
+
 Both gates are **automatic** — any Hugging Face account can accept the terms
-and get immediate access. Authenticate once with `huggingface-cli login` (or
-set `HF_TOKEN`), then:
+and get immediate access. Accept them on both repositories, install the client
+and authenticate once:
 
 ```bash
 pip install -e '.[data]'
+hf auth login            # or set HF_TOKEN; `huggingface-cli login` no longer works
 ```
+
+`build` and `report-drift` name the cause when a fetch fails. If the Hub cannot
+be reached, `build` exits 2 and `report-drift` reports NOT VERIFIED (exit 3),
+naming the network as the reason. If the Hub answers with an HTTP error such as
+429 (rate limited), the message says "answered HTTP 429", with the same exit
+codes: wait, or authenticate (`HF_TOKEN`) for a higher limit. Neither case is a reason to build with
+`--reg-stats estimate`.
 
 > **Coarseness is not the test.** Six aggregate moments over a 600,000-row
 > column reveal nothing firm-level — but they are still *derived* from a
@@ -159,6 +192,10 @@ from your own pull:
 ```bash
 python scripts/build_usd_truth.py --compustat your_fundq.parquet --out data/usd_truth.parquet
 ```
+
+In this panel `quarter` is the **realized** quarter, not the origin;
+`--quarter-column target_quarter` writes it under that name. To submit dollar
+forecasts of your own, see [dollar-forecasts.md](dollar-forecasts.md).
 
 **Do not merge raw Compustat columns against those forecasts.** 26 of the 78
 targets either do not exist under those names or do not mean the same thing
