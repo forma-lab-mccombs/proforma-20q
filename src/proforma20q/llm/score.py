@@ -62,7 +62,11 @@ class RegStatLookup:
     def from_parquet(cls, path) -> "RegStatLookup":
         return cls(pd.read_parquet(path, engine=PARQUET_ENGINE))
 
-    def get(self, feat: str, quarter) -> tuple[float, float, float] | None:
+    def get(self, feat: str, quarter, *, nearest: bool = True
+            ) -> tuple[float, float, float] | None:
+        """``(k, mu, sigma)`` for ``feat`` at ``quarter``. ``nearest=False``
+        turns the nearest-quarter fallback off and returns ``None`` instead --
+        what the build does for a quarter it has no statistics for."""
         if feat not in self._k:
             return None
         p = pd.Timestamp(quarter).to_period("Q")
@@ -70,7 +74,7 @@ class RegStatLookup:
         sg = self._sigma[feat].get(p)
         if mu is None or sg is None:
             avail = self._sorted[feat]
-            if not avail:
+            if not avail or not nearest:
                 return None
             idx = min(range(len(avail)), key=lambda i: abs((avail[i] - p).n))
             mu, sg = self._mu[feat][avail[idx]], self._sigma[feat][avail[idx]]
