@@ -66,11 +66,29 @@ class FakeProvider(AnthropicProvider):
     def batch_problem(self, status):
         return self.problem
 
-    def iter_batch_results(self, status):
+    def download_batch_outputs(self, batch_id, status, run_dir):
+        """The runner saves a batch's output to disk and parses the saved
+        file: write it as a real Message Batches results file."""
         if self.problem:
-            return
-        for cid in self.submitted[int(status["id"][1:]) - 1]:
-            yield self._completion(cid)
+            return []
+        from pathlib import Path
+
+        from proforma20q.llm.providers import batch_file_name
+        self.downloads = getattr(self, "downloads", 0) + 1
+        name = batch_file_name("output", batch_id)
+        lines = [json.dumps(self._batch_line(cid))
+                 for cid in self.submitted[int(batch_id[1:]) - 1]]
+        (Path(run_dir) / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return [name]
+
+    def _batch_line(self, cid):
+        c = self._completion(cid)
+        if c.text is None:
+            return {"custom_id": cid, "result": {"type": "errored", "error": {
+                "type": "error", "error": {"type": "overloaded_error", "message": c.error}}}}
+        return {"custom_id": cid, "result": {"type": "succeeded", "message": {
+            "content": [{"type": "text", "text": c.text}], "stop_reason": c.stop_reason,
+            "usage": c.usage}}}
 
 
 @pytest.fixture()
@@ -254,6 +272,48 @@ def test_cli_score_end_to_end(build, capsys):
     assert "no rate for" in out
 
 
+def test_cli_score_refuses_two_forecasts_under_one_name(build, capsys):
+    """A --compare file named like a baseline (or like another --compare file)
+    used to replace it on the leaderboard without a word."""
+    import shutil
+
+    from proforma20q.cli import main
+    pdir, _tup, _s, sp, tmp = build
+    R.run(_cfg(build, mode="sync"), FakeProvider())
+    _synthetic_truth(build)
+    base = ["llm", "score", "--model", MODEL, "--out", str(tmp / "runs"), "--sample", str(sp),
+            "--processed", str(pdir), "--tag", TAG]
+    assert main(base) == 0
+    run_dir = R.run_dir_for(tmp / "runs", "unstructured", MODEL)
+    own = next(run_dir.glob("*__predictions.parquet"))
+    report = run_dir / "score_report.json"
+    for d in ("baselines", "mine", "theirs"):
+        (tmp / d).mkdir()
+        shutil.copy(own, tmp / d / "naive__predictions.parquet")
+    capsys.readouterr()
+
+    def refused(extra):
+        report.unlink(missing_ok=True)
+        assert main(base + extra) == 2
+        err = capsys.readouterr().err
+        assert "both named 'naive'" in err and "nothing was scored" in err
+        assert not report.exists()
+
+    baselines = ["--against", "baselines", "--baseline-dir", str(tmp / "baselines")]
+    refused(["--compare", str(tmp / "mine" / "naive__predictions.parquet")] + baselines)
+    refused(["--compare", str(tmp / "mine" / "naive__predictions.parquet"),
+             str(tmp / "theirs" / "naive__predictions.parquet")])
+    # distinct names still score together
+    assert main(base + baselines) == 0
+    models = {r["model"] for r in json.loads(report.read_text())["leaderboard"]}
+    assert "naive" in models and len(models) == 2
+    # the run's own name is protected too
+    shutil.copy(own, tmp / "mine" / own.name)
+    report.unlink()
+    assert main(base + ["--compare", str(tmp / "mine" / own.name)]) == 2
+    assert "both named" in capsys.readouterr().err and not report.exists()
+
+
 def test_cli_prompts_and_dry_run(build, capsys):
     from proforma20q.cli import main
     pdir, _tup, _s, sp, tmp = build
@@ -376,14 +436,25 @@ def test_missing_key_fails_once_up_front(build, capsys):
                  str(pdir), "--tag", TAG, "--out", str(tmp / "runs"), "--dry-run"]) == 0
 
 
-def test_failed_batch_is_reported_and_its_origins_resubmitted(build, capsys):
+def test_failed_batch_is_blocked_until_released_then_resubmitted(build, capsys):
+    """A batch the provider reports as failed, with no result at all, is never
+    marked collected on the strength of the status alone; its origins are
+    resubmitted only after --resubmit-failed-batch."""
     p = FakeProvider(problem="batch failed: invalid_request bad model (line 1)")
-    s = R.run(_cfg(build, mode="batch"), p)
-    out = capsys.readouterr().out
-    assert "did not complete normally" in out and "bad model" in out
-    assert s["batch_problems"] and s["answered"] == 0
+    with pytest.raises(SystemExit, match="--resubmit-failed-batch") as ei:
+        R.run(_cfg(build, mode="batch"), p)
+    assert "bad model" in str(ei.value) and "no result for any" in str(ei.value)
     sc = json.loads((_run_dir(build) / R.BATCH_SIDECAR).read_text())
-    assert "bad model" in sc["batches"][0]["problem"]
+    assert "bad model" in sc["batches"][0]["problem"] and not sc["batches"][0]["collected"]
+    with pytest.raises(SystemExit, match="--resubmit-failed-batch"):   # a rerun: still blocked
+        R.run(_cfg(build, mode="batch"), p)
+    assert len(p.submitted) == 1
+    s = R.run(_cfg(build, mode="batch", resubmit_failed_batch=("b1",)), p)
+    out = capsys.readouterr().out
+    assert "did not complete normally" in out and "released" in out
+    assert s["batch_problems"] and s["answered"] == 0 and len(p.submitted) == 1
+    sc = json.loads((_run_dir(build) / R.BATCH_SIDECAR).read_text())
+    assert sc["batches"][0]["collected"] and sc["batches"][0]["released_by"]
     p2 = FakeProvider()
     s2 = R.run(_cfg(build, mode="batch"), p2)
     assert len(p2.submitted) == 1 and s2["answered"] == s2["n_prompted"]
@@ -425,13 +496,34 @@ def test_rejected_submit_leaves_no_marker(build):
     class Rejecting(FakeProvider):
         def submit_batch(self, requests):
             list(requests)
-            raise ProviderError("batch create failed: HTTP 400 -- nope")
+            e = ProviderError("batch create failed: HTTP 400 -- nope")
+            e.batch_maybe_created = False                   # a definite rejection
+            raise e
     with pytest.raises(ProviderError):
         R.run(_cfg(build, mode="batch"), Rejecting())
     sc = json.loads((_run_dir(build) / R.BATCH_SIDECAR).read_text())
     assert sc["batches"] == []
     s = R.run(_cfg(build, mode="batch"), FakeProvider())          # and a rerun just works
     assert s["answered"] == s["n_prompted"]
+
+
+def test_an_ambiguous_submit_failure_keeps_the_marker(build):
+    """An error that does not say the provider accepted nothing keeps the
+    marker: the next run stops instead of resubmitting."""
+    from proforma20q.llm.providers import ProviderError
+
+    class Ambiguous(FakeProvider):
+        def submit_batch(self, requests):
+            list(requests)
+            raise ProviderError("batch create failed: HTTP 502")
+    with pytest.raises(ProviderError):
+        R.run(_cfg(build, mode="batch"), Ambiguous())
+    (b,) = json.loads((_run_dir(build) / R.BATCH_SIDECAR).read_text())["batches"]
+    assert b["batch_id"] is None and "HTTP 502" in b["submit_error"]
+    p = FakeProvider()
+    with pytest.raises(SystemExit, match="never got an id"):
+        R.run(_cfg(build, mode="batch"), p)
+    assert p.submitted == []
 
 
 def test_dry_run_checks_settings(build):
