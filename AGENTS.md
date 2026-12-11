@@ -37,23 +37,32 @@ them.
   the `wrds` client's single-attempt path deliberately, because
   `wrds.Connection.connect()` falls back to prompting and connecting a *second*
   time. Do not replace it with a bare `wrds.Connection(...)`.
-- **Open one connection and reuse it** for multi-step work. Every entry point
-  takes `connection=`:
+- **Prefer one `proforma20q download` call.** It opens one connection, pulls
+  year-by-year over it, and caches each chunk. After an interruption that was
+  **not** an authentication failure, a re-run resumes from the cache (one more
+  authentication per re-run, never one per year). After an authentication
+  failure, stop and ask a human, as above.
+  `build` needs no WRDS connection once the raw panel exists.
+- **If you must reuse a connection** from Python, `download()` is the only
+  entry point that takes `connection=`. Open the connection with the
+  single-attempt helper, not a bare `wrds.Connection(...)`:
 
   ```python
-  import wrds
-  from proforma20q.download import download
-  db = wrds.Connection(wrds_username=USER)      # authenticate ONCE
+  from proforma20q.download import _connect_once, download
+  db = _connect_once(USER)                      # ONE attempt with wrds 3.4.0 (see below)
   try:
-      download(USER, connection=db)             # chunks internally; one auth
+      download(USER, connection=db)             # chunks internally; no new auth
   finally:
       db.close()
   ```
 
-  `download()` already pulls year-by-year and caches each chunk, so an
-  interrupted pull resumes without re-authenticating. Do **not** write your own
-  per-year loop that calls `download()` without `connection=` — that is 55
-  separate authentications.
+  `_connect_once` is internal (no public equivalent exists yet). It makes one
+  attempt and raises on failure with wrds 3.4.0, as pinned in
+  `requirements-lock.txt`; install from the lockfile. With a `wrds` version
+  that lacks the single-attempt method it prints a warning and falls back to
+  `db.connect()`, which can prompt and connect again. Do **not**
+  write your own per-year loop that calls `download()` without `connection=` —
+  that is 55 separate authentications.
 - Never read, log, echo, or copy the contents of the `pgpass` file.
 
 ## 2. Never edit the task definition to make something pass
@@ -76,8 +85,9 @@ a *different* target space, and its numbers are not comparable to any published
 result. Never edit the md5 pins in `checksums.py` or
 `scripts/download_artifacts.py` to make a mismatched download verify.
 
-If checksum verification fails, or `report-drift` FAILs or reports **NOT
-VERIFIED**, **that is a result to report, not a test to fix.** Do not adjust
+If checksum verification fails, or `report-drift` FAILs, reports **NOT
+VERIFIED** (exit 3; a network failure is named in its reason line) or **NOT
+COMPARED** (exit 2), **that is a result to report, not a test to fix.** Do not adjust
 expected values, relax a threshold, or regenerate a pinned artifact to get a
 green run. A benchmark built on an edited
 definition is worse than a failing one, because it looks correct.
@@ -93,12 +103,17 @@ Two specific traps:
   `requirements-lock.txt`). A mismatch there is expected; do not go looking for
   a way to "fix" it.
 
+Likewise, convert dollar forecasts with `proforma20q.usd`
+([docs/dollar-forecasts.md](docs/dollar-forecasts.md)), never with a
+hand-written transform: a wrong conversion validates and scores without error.
+
 ## 3. Resource preconditions — check before launching, not after
 
-Measured on the canonical 1970–2024 panel on a 64 GB workstation, with two
-exceptions. The download was timed on an earlier pull of a slightly smaller
-universe. The linear-family timings come from a train split ~15% smaller than
-the canonical one, so expect them to run somewhat longer:
+Measured on the [camera-ready build](docs/reproducing.md#camera-ready-and-paper-submission-builds)
+(the canonical 1970–2024 panel) on a 64 GB workstation, with two exceptions
+taken on the paper-submission build: the download, and the linear-family
+timings, whose train split was ~15% smaller than the canonical one, so expect
+them to run somewhat longer:
 
 | step | wall | peak RSS |
 |---|---|---|
@@ -143,9 +158,10 @@ separately (`--which tabular`, then `--which tuple`).
 
 | code | meaning |
 |---|---|
-| `0` | success (for `report-drift`: PASS) |
-| `1` | authentication failure; invalid forecast file; common-sample invariant violated; **drift beyond threshold** |
-| `2` | precondition missing (no build present, no raw panel, unreadable forecast) |
+| `0` | success (for `report-drift`: PASS, for the views that were built) |
+| `1` | authentication failure; invalid forecast file (`validate`); common-sample invariant violated or an empty scored sample (`evaluate`); `report-drift` **FAIL**: drift beyond a threshold, an artifact missing from a view that was built, a view whose build did not finish (`incomplete`), or an id-map mismatch — even when the canonical statistics could not be fetched |
+| `2` | precondition missing: no build present, no raw panel, canonical statistics unobtainable (network, HTTP error, gate, or a local file that fails the pin), `--reg-stats <path>` not found; `report-drift` **NOT COMPARED** (nothing to compare); for `evaluate`, a missing or unreadable forecast, a missing `--sample-mask`/`--grid-rows` file or a mask that cannot be applied, a `.npy` mask without `--grid-rows`/`--mask-is-grid-aligned`, or a forecast whose name collides with a baseline or another forecast |
+| `3` | `report-drift` **NOT VERIFIED**: the canonical statistics could not be fetched or do not apply to this build, and nothing has definitely failed (a definite failure is `1`, with the fetch problem printed as a note) |
 
 When checking exit status in a shell, **do not read `$?` after a pipeline** —
 `cmd | tail` reports `tail`'s status. Redirect to a file, or use
@@ -179,8 +195,8 @@ public prompts and query harness suffice. The rules are in
   a repository, however good its score. Every row needs a `link`.
 - Do not hand-edit the leaderboard block in README.md or the bar images. Edit
   the CSV and run `python scripts/make_leaderboard.py`; CI fails if they drift.
-- A Full-track score comes from `evaluate --sample-mask` on the Full-sample
-  mask. The CSV's `cells` column is the canonical sample size; report your own
+- A Full-track score comes from `evaluate --sample-mask … --grid-rows` on the
+  Full-sample mask and its row index. The CSV's `cells` column is the canonical sample size; report your own
   `n_complete` separately, never in its place.
 
 ---
@@ -191,9 +207,13 @@ State:
 
 - the exact commands run and their exit codes;
 - for any build: row counts per split, which reg-stats space was used
-  (`--reg-stats canonical` vs `estimate` — they are different ground truths),
+  (`--reg-stats canonical` vs `estimate` — they are different ground truths;
+  read it from the `target space :` line `report-drift` prints, or from
+  `build_provenance__<suffix>.json`, not from memory of the command line),
   and the `report-drift` verdict;
-- for any score: `n_complete` and whether the common-sample invariant held;
+- for any score: `n_complete`, the `Scored sample:` line (which sample was
+  scored), each model's coverage line and the model that binds the common
+  sample, any `*** WARNING` lines, and whether the common-sample invariant held;
 - **anything you could not verify**, explicitly.
 
 Coverage numbers are load-bearing: `evaluate` scores on the strict intersection

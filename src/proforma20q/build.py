@@ -1291,6 +1291,369 @@ def id_map_log_lines(id_check: dict) -> list[str]:
     ]
 
 
+# ---------------------------------------------------------------------------
+# Build provenance
+# ---------------------------------------------------------------------------
+# `--reg-stats` decides the target space, i.e. the ground truth a forecast is
+# scored against, and two builds differing only in it write identically named
+# files. The sidecar below is the record of which one a directory holds. It
+# carries hashes, names, versions and timestamps only -- no Compustat-derived
+# value, not even a row count.
+PROVENANCE_SCHEMA_VERSION = 1
+VIEWS = ("tabular", "tuple")
+# Only the tabular view is normalized by the regularization statistics (and
+# only the tabular view is judged for drift); the tuple view holds raw values.
+# So "which target space is this build in" is a question about the TABULAR
+# view, and the statistics file next to the artifacts is the tabular view's.
+STATS_VIEW = "tabular"
+_SPACES = ("canonical", "estimate", "path", "in-memory")
+
+
+def provenance_path(processed_dir, suffix: str) -> Path:
+    """Where a build's provenance sidecar lives: next to its artifacts."""
+    return Path(processed_dir) / f"build_provenance__{suffix}.json"
+
+
+def read_provenance(processed_dir, suffix: str) -> dict | None:
+    """The provenance record of the build under ``processed_dir``, or ``None``.
+
+    ``None`` means no sidecar: the build predates provenance records, or the
+    files were not written by :func:`build`. That is "target space unknown",
+    never "canonical" -- callers must not default it.
+
+    The record (``schema_version`` 1)::
+
+        {"schema_version": 1, "suffix": ..., "dataset_tag": ...,
+         "package_version": ..., "built_at": "<UTC ISO-8601>",
+         "reg_stats": {"space": "canonical" | "estimate" | "path" | "in-memory"
+                                | "unknown",
+                       "source_path": <str, only for "path">,
+                       "source_md5": <md5 of the statistics file read, or null>,
+                       "canonical_pin_md5": <the published pin>,
+                       "matches_canonical_pin": true | false | null,
+                       "written_file": "regularization_stats__<suffix>.parquet",
+                       "written_md5": <md5 of that file as written>},
+         "views": {"tabular": {"built_at": ..., "package_version": ...,
+                               "reg_stats_space": ..., "reg_stats_source_path": ...,
+                               "reg_stats_source_md5": ...,
+                               "reg_stats_written_md5": ...},
+                   "tuple": {...}},
+         "views_incomplete": {"tuple": {"started_at": ..., "reg_stats_space": ...}}}
+
+    ``reg_stats`` describes the statistics file now on disk. Only a call that
+    builds the tabular view writes that file (a tuple-only call writes it only
+    into a directory that has none), so it is the tabular view's statistics.
+    Each entry of ``views`` records what *that view's* call asked for, so a
+    directory assembled from calls with different ``--reg-stats`` is detectable
+    (:func:`provenance_lines` flags it); the target space of the build is the
+    tabular view's (:func:`target_space`). ``space`` is ``canonical`` only when
+    the statistics file hashed to the published pin.
+
+    ``views_incomplete`` lists views a build call set out to write and did not
+    finish (written when the call starts, cleared as each view completes). A
+    view listed there is not "not built": its files, if any, are partial or
+    stale, and ``report-drift`` fails it. Absent in records that have none.
+
+    Raises ``ValueError`` if the sidecar exists but is not a readable record --
+    an unreadable record is not the same as an absent one.
+    """
+    import json
+    p = provenance_path(processed_dir, suffix)
+    if not p.exists():
+        return None
+    try:
+        rec = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise ValueError(f"{p} is not a readable provenance record: {e}") from e
+    if not isinstance(rec, dict) or not isinstance(rec.get("reg_stats"), dict):
+        raise ValueError(f"{p} is not a provenance record (no `reg_stats` object)")
+    return rec
+
+
+def incomplete_views(prov: dict | None) -> list[str]:
+    """Views a build call started and did not finish (``[]`` without a record)."""
+    pending = (prov or {}).get("views_incomplete") or {}
+    return [v for v in VIEWS if v in pending]
+
+
+def write_provenance(out_dir, suffix: str, *, reg_stats: dict | None, dataset_tag=None,
+                     rebuilding=(), completed=(), view_reg_stats: dict | None = None,
+                     call_started: str | None = None) -> Path:
+    """Write (or update) the provenance sidecar for a build.
+
+    ``rebuilding`` are the views this build call set out to write and
+    ``completed`` those it has finished; the rest of ``rebuilding`` is recorded
+    in ``views_incomplete`` until it completes, so a call that dies part-way
+    leaves a record saying so. A view recorded by an earlier call is carried
+    forward only if this call is not rebuilding it and its files are still
+    there -- the supported way to build on a small machine is one view per
+    call, and the second call must not erase the record of the first. A view an
+    earlier call left incomplete stays incomplete until a call rebuilds it.
+
+    ``reg_stats`` describes the statistics file this call wrote, or ``None`` if
+    it wrote none (a tuple-only call into a directory that already has one):
+    the record of the file on disk is then carried forward unchanged.
+    ``view_reg_stats`` is what the completed views are recorded as built
+    against (default: ``reg_stats``); ``call_started`` is when this call
+    began (recorded for its unfinished views).
+    """
+    import json
+    from datetime import datetime, timezone
+
+    from . import __version__
+    from .config import REG_STATS_MD5
+
+    out_dir = Path(out_dir)
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        prior = read_provenance(out_dir, suffix)
+    except ValueError:
+        prior = None  # an unreadable record cannot vouch for anything; start over
+    prior = prior or {}
+    view_info = view_reg_stats if view_reg_stats is not None else (reg_stats or {})
+    views: dict = {}
+    for view, rec in (prior.get("views") or {}).items():
+        if (view in VIEWS and view not in rebuilding and isinstance(rec, dict)
+                and any(out_dir.glob(f"{view}_*__{suffix}.parquet"))):
+            views[view] = rec
+    for view in completed:
+        views[view] = {
+            "built_at": now, "package_version": __version__,
+            "reg_stats_space": view_info.get("space"),
+            "reg_stats_source_path": view_info.get("source_path"),
+            "reg_stats_source_md5": view_info.get("source_md5"),
+            "reg_stats_written_md5": view_info.get("written_md5"),
+        }
+    pending: dict = {}
+    for view, rec in (prior.get("views_incomplete") or {}).items():
+        if view in VIEWS and view not in rebuilding:
+            pending[view] = rec
+    for view in rebuilding:
+        if view in VIEWS and view not in completed:
+            pending[view] = {"started_at": call_started or now,
+                             "package_version": __version__,
+                             "reg_stats_space": view_info.get("space")}
+
+    if reg_stats is not None:
+        reg_record = {
+            "space": reg_stats["space"],
+            "source_path": reg_stats.get("source_path"),
+            "source_md5": reg_stats.get("source_md5"),
+            "canonical_pin_md5": REG_STATS_MD5,
+            "matches_canonical_pin": reg_stats.get("matches_canonical_pin"),
+            "written_file": reg_stats.get("written_file"),
+            "written_md5": reg_stats.get("written_md5"),
+        }
+    elif isinstance(prior.get("reg_stats"), dict):
+        reg_record = prior["reg_stats"]
+    else:
+        # A file this call did not write, and no record of who did (a build
+        # from before provenance records): its space is unknown, and said so.
+        from .gated import md5sum
+        reg_file = out_dir / f"regularization_stats__{suffix}.parquet"
+        reg_record = {
+            "space": "unknown", "source_path": None, "source_md5": None,
+            "canonical_pin_md5": REG_STATS_MD5, "matches_canonical_pin": None,
+            "written_file": reg_file.name,
+            "written_md5": md5sum(reg_file) if reg_file.exists() else None,
+        }
+    record = {
+        "schema_version": PROVENANCE_SCHEMA_VERSION,
+        "suffix": suffix,
+        "dataset_tag": dataset_tag,
+        "package_version": __version__,
+        "built_at": now,
+        "reg_stats": reg_record,
+        "views": {v: views[v] for v in VIEWS if v in views},
+    }
+    if pending:
+        record["views_incomplete"] = {v: pending[v] for v in VIEWS if v in pending}
+    path = provenance_path(out_dir, suffix)
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    # On Windows an antivirus scanner or indexer can briefly hold the target
+    # and make the replace raise PermissionError; do not abort a long build
+    # for that. A persistent failure still raises.
+    import os
+    import time
+    for attempt in range(5):
+        try:
+            os.replace(tmp, path)
+            break
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.2)
+    return path
+
+
+def _judged_stats(prov: dict | None) -> tuple[str, dict, str]:
+    """``(space, record, basis)`` for the statistics the build is judged by.
+
+    The tabular view's own record when there is one -- it is the only view the
+    statistics normalize and the only one judged for drift, so a later
+    tuple-only call (whatever its ``--reg-stats``) cannot change the answer.
+    ``unknown`` when the tabular view was started and not finished. The
+    statistics file's record otherwise (no tabular view recorded).
+    ``record`` has ``space`` / ``source_path`` / ``source_md5`` /
+    ``written_md5`` keys.
+    """
+    if prov is None:
+        return "unknown", {}, "none"
+    views = prov.get("views") or {}
+    tab = views.get(STATS_VIEW)
+    if isinstance(tab, dict):
+        rec = {"space": tab.get("reg_stats_space"),
+               "source_path": tab.get("reg_stats_source_path"),
+               "source_md5": tab.get("reg_stats_source_md5"),
+               "written_md5": tab.get("reg_stats_written_md5")}
+        if rec["space"] == "path" and not rec["source_path"]:
+            reg = prov.get("reg_stats") or {}
+            if reg.get("source_md5") and reg.get("source_md5") == rec["source_md5"]:
+                rec["source_path"] = reg.get("source_path")
+        basis = "tabular view"
+    elif STATS_VIEW in incomplete_views(prov):
+        return "unknown", {}, "tabular view incomplete"
+    else:
+        reg = prov.get("reg_stats") or {}
+        rec = {k: reg.get(k) for k in ("space", "source_path", "source_md5", "written_md5")}
+        basis = "statistics file"
+    space = rec.get("space")
+    return (space if space in _SPACES else "unknown"), rec, basis
+
+
+def target_space(prov: dict | None) -> str:
+    """``canonical`` / ``estimate`` / ``path`` / ``in-memory`` / ``unknown``.
+
+    The space of the TABULAR view when the record has one (see
+    :func:`_judged_stats`): that is the view the statistics normalize and the
+    one ``report-drift`` judges. ``unknown`` for a build with no (or an
+    unrecognisable) record, or whose tabular view did not finish. Only
+    ``canonical`` means "the published target space".
+    """
+    return _judged_stats(prov)[0]
+
+
+def _same_stats(a: dict, b: dict) -> bool:
+    """Whether two ``{space, source_md5, written_md5}`` records name the same
+    statistics, on the strongest evidence both carry."""
+    if a.get("space") != b.get("space"):
+        return False
+    if a.get("source_md5") and b.get("source_md5"):
+        return a["source_md5"] == b["source_md5"]
+    if a.get("written_md5") and b.get("written_md5"):
+        return a["written_md5"] == b["written_md5"]
+    return True
+
+
+def _views_in_other_spaces(prov: dict) -> list[str]:
+    """The tabular view, if it is recorded as built against different
+    statistics than the ``regularization_stats`` file the record says is on
+    disk now (the tuple view does not read that file, so it is not compared
+    with it -- see :func:`_view_spaces_differ`)."""
+    reg = prov.get("reg_stats") or {}
+    tab = (prov.get("views") or {}).get(STATS_VIEW)
+    if not isinstance(tab, dict):
+        return []
+    rec = {"space": tab.get("reg_stats_space"),
+           "source_md5": tab.get("reg_stats_source_md5"),
+           "written_md5": tab.get("reg_stats_written_md5")}
+    return [] if _same_stats(rec, reg) else [STATS_VIEW]
+
+
+def _view_spaces_differ(prov: dict) -> bool:
+    """Whether the two recorded views were built by calls that asked for
+    different regularization statistics."""
+    views = prov.get("views") or {}
+    recs = [views.get(v) for v in VIEWS]
+    if not all(isinstance(r, dict) for r in recs):
+        return False
+    a, b = ({"space": r.get("reg_stats_space"), "source_md5": r.get("reg_stats_source_md5")}
+            for r in recs)
+    return not _same_stats(a, b)
+
+
+def provenance_is_mixed(prov: dict | None) -> bool:
+    """Whether the record shows parts of the directory built against different
+    regularization statistics (either ``*** MIXED`` case of
+    :func:`provenance_lines`)."""
+    if not prov:
+        return False
+    return bool(_views_in_other_spaces(prov)) or _view_spaces_differ(prov)
+
+
+def provenance_lines(prov: dict | None, *, label: str = "build") -> list[str]:
+    """Printable summary of a provenance record (``None`` = no sidecar).
+
+    One place renders it so ``build``, ``report-drift`` and anything that
+    scores against a build say the same thing about which target space it is
+    in -- and say "unknown" in so many words when there is no record.
+    """
+    if prov is None:
+        return [f"  {label} provenance: NOT RECORDED (no build_provenance sidecar next "
+                f"to the artifacts).",
+                "    target space : UNKNOWN -- built before provenance was recorded, "
+                "or not written by `proforma20q build`"]
+    space, rec, basis = _judged_stats(prov)
+    md5 = rec.get("source_md5") or rec.get("written_md5") or "?"
+    if space == "canonical":
+        desc = (f"CANONICAL -- the regularization statistics used (md5 {md5}) match "
+                f"the published pin")
+    elif space == "estimate":
+        desc = ("ESTIMATE -- statistics re-estimated from this panel's train split "
+                f"(md5 {md5}).\n                   NOT the published target space: "
+                "scores are not comparable to published numbers")
+    elif space == "path":
+        desc = (f"CUSTOM -- explicit statistics file {rec.get('source_path') or '?'}\n"
+                f"                   (md5 {md5}) does not match the published pin "
+                f"{(prov.get('reg_stats') or {}).get('canonical_pin_md5')}.\n"
+                f"                   NOT the published target space: scores are not "
+                f"comparable to published numbers")
+    elif space == "in-memory":
+        desc = ("IN-MEMORY -- a statistics frame passed to build() directly; not "
+                "checked against the published pin")
+    elif basis == "tabular view incomplete":
+        desc = ("UNKNOWN -- the tabular view was started and did not finish, so "
+                "its files are partial or stale")
+    else:
+        desc = f"UNKNOWN -- unrecognised record ({rec.get('space')!r})"
+    views = prov.get("views") or {}
+    built = ", ".join(f"{v} ({(views[v] or {}).get('built_at', '?')})"
+                      for v in VIEWS if v in views) or "none completed"
+    lines = [f"  {label} provenance ({provenance_path('', prov.get('suffix', '?')).name}):",
+             f"    target space : {desc}"]
+    if basis == "tabular view":
+        lines.append("                   (the tabular view's -- the view the statistics "
+                     "normalize and report-drift judges)")
+    lines += [f"    views built  : {built}",
+              f"    written by   : proforma-20q {prov.get('package_version', '?')} "
+              f"at {prov.get('built_at', '?')}"]
+    for view in incomplete_views(prov):
+        started = ((prov.get("views_incomplete") or {}).get(view) or {}).get("started_at", "?")
+        lines.append(
+            f"    *** INCOMPLETE: the {view} view was requested by a build call "
+            f"started at {started} that did not\n"
+            f"    *** finish; its files are partial or stale. Rebuild it "
+            f"(`--which {view}`) before relying on this directory.")
+    if _views_in_other_spaces(prov):
+        lines.append(
+            "    *** MIXED: the tabular view was built against different "
+            "regularization statistics than the\n"
+            "    *** regularization_stats file now on disk. Rebuild it with the "
+            "same --reg-stats before relying on this directory.")
+    if _view_spaces_differ(prov):
+        tab, tup = (views[v] for v in VIEWS)
+        lines.append(
+            f"    *** MIXED: the views were built by calls with DIFFERENT --reg-stats: "
+            f"tabular {str(tab.get('reg_stats_space')).upper()}, "
+            f"tuple {str(tup.get('reg_stats_space')).upper()}.\n"
+            f"    *** The target space above is the tabular view's (the tuple view "
+            f"holds raw values and does not\n"
+            f"    *** use the statistics), but the directory was not built as one "
+            f"build: rebuild with one --reg-stats.")
+    return lines
+
+
 def _year_to_max_q(year: int) -> int:
     return (pd.Period(f"{year}Q4", freq="Q").ordinal - BASE_QUARTER.ordinal)
 
@@ -1412,21 +1775,87 @@ def build(
 
     target_items = [it for it in items if it in raw.columns]
     train_cutoff = pd.Timestamp(f"{splits['train_end_year']}-12-31")
-    if reg_stats is None:
-        log(f"Estimating regularization stats (train cutoff {train_cutoff.date()}) ...")
-        reg_stats = create_regularization_stats(raw, items, fe, train_cutoff)
-    else:
-        if not isinstance(reg_stats, pd.DataFrame):
-            log(f"Using FROZEN regularization stats from {reg_stats} ...")
-            reg_stats = pd.read_parquet(reg_stats, engine="fastparquet")
-        else:
-            log("Using FROZEN regularization stats (in-memory) ...")
-        reg_stats = reg_stats.copy()
-        reg_stats["quarter"] = pd.to_datetime(reg_stats["quarter"])
-    reg_path = out_dir / f"regularization_stats__{suffix}.parquet"
-    reg_stats.to_parquet(reg_path, engine="fastparquet", index=False)
+    # Which target space this is gets decided HERE, from the bytes actually
+    # used, and written next to the artifacts (see `write_provenance`). The file
+    # names do not carry it: an estimate build and a canonical build write
+    # identically named files.
+    #
+    # Only the tabular view is normalized by these statistics; the tuple view
+    # never reads them. So a call that does not build the tabular view leaves
+    # an existing statistics file alone: rewriting it would put the file next
+    # to the tabular artifacts out of step with the statistics those artifacts
+    # were built against (and with what downstream readers of the file, which
+    # all work in the tabular target space, assume). Into a directory that has
+    # no statistics file yet it still writes one, so the directory is never
+    # missing an artifact of the published list; a later tabular call
+    # overwrites it with the statistics that view is actually built against.
+    from datetime import datetime, timezone
 
-    written = {"reg_stats": reg_path}
+    from .gated import md5sum
+    call_started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    reg_path = out_dir / f"regularization_stats__{suffix}.parquet"
+    write_stats = "tabular" in which or not reg_path.exists()
+    if reg_stats is None:
+        reg_info = {"space": "estimate", "source_path": None, "source_md5": None,
+                    "matches_canonical_pin": None}
+        if write_stats:
+            log(f"Estimating regularization stats (train cutoff {train_cutoff.date()}) ...")
+            reg_stats = create_regularization_stats(raw, items, fe, train_cutoff)
+    elif not isinstance(reg_stats, pd.DataFrame):
+        from .config import reg_stats_file_is_canonical
+        matches, source_md5 = reg_stats_file_is_canonical(reg_stats)
+        reg_info = {"space": "canonical" if matches else "path",
+                    "source_path": None if matches else str(Path(reg_stats).resolve()),
+                    "source_md5": source_md5, "matches_canonical_pin": matches}
+        if write_stats:
+            log(f"Using FROZEN regularization stats from {reg_stats} ...")
+            log("  md5 " + source_md5 + (
+                " -- matches the published canonical pin" if matches else
+                " -- does NOT match the published canonical pin: this is a custom "
+                "target space, not the published one"))
+            reg_stats = pd.read_parquet(reg_stats, engine="fastparquet")
+    else:
+        reg_info = {"space": "in-memory", "source_path": None, "source_md5": None,
+                    "matches_canonical_pin": None}
+        if write_stats:
+            log("Using FROZEN regularization stats (in-memory) ...")
+
+    views_done: list[str] = []
+    views_requested = [v for v in VIEWS if v in which]
+
+    def _record_provenance() -> Path:
+        return write_provenance(out_dir, suffix,
+                                reg_stats=reg_info if write_stats else None,
+                                view_reg_stats=reg_info, dataset_tag=dataset_tag,
+                                rebuilding=views_requested, completed=views_done,
+                                call_started=call_started)
+
+    written: dict[str, Path] = {}
+    if write_stats:
+        if reg_info["space"] != "estimate":
+            reg_stats = reg_stats.copy()
+            reg_stats["quarter"] = pd.to_datetime(reg_stats["quarter"])
+        # The unfinished-view record goes down BEFORE the statistics file
+        # changes: a run killed in between must not leave the old sidecar
+        # vouching for a tabular view whose statistics file is already new.
+        reg_info["written_file"] = reg_path.name
+        reg_info["written_md5"] = None
+        _record_provenance()
+        reg_stats.to_parquet(reg_path, engine="fastparquet", index=False)
+        written["reg_stats"] = reg_path
+        reg_info["written_file"] = reg_path.name
+        reg_info["written_md5"] = md5sum(reg_path)
+    else:
+        log(f"Tuple view only: the regularization statistics are not used by it, so "
+            f"{reg_path.name}\n  (the tabular view's) is left as it is.")
+        reg_info["written_file"] = None
+        reg_info["written_md5"] = None
+
+    # Recorded as soon as the call starts -- with every requested view marked
+    # incomplete -- then again as each view completes. A build that dies
+    # half-way therefore leaves an honest record of what the directory holds
+    # (including that a view is unfinished), rather than the previous run's.
+    written["provenance"] = _record_provenance()
 
     if "tuple" in which:
         log("Building tuple view ...")
@@ -1455,6 +1884,8 @@ def build(
             part.to_parquet(p, engine="fastparquet")
             written[f"tuple_{name}"] = p
             log(f"  tuple_{name}: {len(part):,} rows")
+        views_done.append("tuple")
+        _record_provenance()
 
     if "tabular" in which:
         log("Building tabular view ...")
@@ -1473,6 +1904,10 @@ def build(
             written[f"tabular_{name}"] = p
             log(f"  tabular_{name}: {len(part):,} rows, {part.shape[1]} cols")
             del part
+        views_done.append("tabular")
+        _record_provenance()
 
     log(f"Build complete. suffix='{suffix}'")
+    for line in provenance_lines(read_provenance(out_dir, suffix)):
+        log(line)
     return written

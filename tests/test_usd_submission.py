@@ -236,6 +236,36 @@ def test_firm_ids_match_with_or_without_zero_padding(conv):
     assert a == b and np.isfinite(a)
 
 
+def test_firm_ids_agree_with_the_evaluators_canonicalisation(conv):
+    """int, zero-padded string and float-like string are one firm, as in
+    ``truth_grid.canon_firm_ids`` (the evaluator's own function)."""
+    from proforma20q.truth_grid import canon_firm_ids
+    ids = [1045, "001045", "1045.0", " 1045 ", 1045.0]
+    assert len(set(usd._firm_keys(ids))) == 1
+    assert list(usd._firm_keys(["ABC", "nan"])) == ["ABC", "nan"]
+    assert set(canon_firm_ids(pd.Series(ids[:3], dtype=object)).tolist()) == {1045}
+    out = conv.convert(_fc(firm=ids))["prediction"]
+    assert np.isfinite(out).all() and out.nunique() == 1
+    assert conv.report.n_no_scale == 0
+
+
+def test_a_nan_mu_or_sigma_is_counted_and_warned():
+    st = _stats()
+    bad = (st["feature"] == "revtq") & (st["quarter"] == QUARTERS[0].to_timestamp(how="end"))
+    st.loc[bad, "sigma"] = np.nan
+    c = usd.UsdConverter(st, _scale())
+    with pytest.warns(usd.UsdConversionWarning, match="NaN mean or standard deviation"):
+        out = c.convert(_fc(prediction_musd=[120.0, 130.0]))
+    assert out["prediction"].isna().all()
+    assert c.report.n_nan_stats == 2 and c.report.n_no_stats == 0
+    # finite statistics: no such warning, output unchanged
+    ok = usd.UsdConverter(_stats(), _scale())
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        z = ok.convert(_fc())["prediction"].iloc[0]
+    assert ok.report.n_nan_stats == 0 and np.isfinite(z)
+
+
 def test_missing_scale_at_the_origin_is_nan_and_counted():
     """An unknown firm, and a known firm at a quarter the table does not have."""
     sc = _scale()

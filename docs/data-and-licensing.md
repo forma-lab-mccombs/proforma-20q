@@ -46,13 +46,57 @@ the split exists to prevent. Each ships as `LICENSE.md` in its gated repository
 and is what the gate presents for acceptance; the `LICENSE` file here is
 Apache-2.0 and governs the code alone.
 
+### What the licences require
+
+The licence text shipped as `LICENSE.md` in each gated repository governs:
+[`forma-lab-mccombs/forma`](https://huggingface.co/forma-lab-mccombs/forma) (plain
+variant) and
+[`forma-lab-mccombs/proforma-20q-artifacts`](https://huggingface.co/datasets/forma-lab-mccombs/proforma-20q-artifacts)
+(WRDS-Conditioned variant). This section is a plain-language summary, not the
+licence. Quotations are from the dataset repository's text (version 1.0).
+
+- **Non-commercial research use only**, for both variants. The dataset licence
+  (§1) says: "Use by or on behalf of a commercial entity, or in the development,
+  testing, marketing, or operation of any commercial product or service —
+  including any investment, trading, or advisory activity — is **not**
+  Non-Commercial Research Use." For commercial licensing enquiries, the licence
+  names "UT Discovery to Impact at `ip@discoveries.utexas.edu`".
+- **Your own Compustat/WRDS entitlement for the dataset repository's files**
+  (the Full-sample mask and its row index, the released forecasts, the drift
+  statistics). The dataset licence (§3): "Your rights under Section 2 are
+  conditioned on your holding, for the entire period of your use, a current and
+  valid licence to the relevant Compustat data through WRDS or directly from
+  S&P Global Market Intelligence." A Hugging Face account lets you download the
+  files; it does not by itself give you that entitlement.
+- **No redistribution.** Do not commit, attach or re-host the gated files. The
+  dataset licence (§4) adds: "Publishing aggregate research results — tables,
+  figures, summary statistics, and evaluation metrics computed from the
+  Licensed Materials — is permitted and encouraged, provided those results do
+  not disclose firm-level values from the Underlying Data."
+- **Attribution required.** The dataset licence (§5): "Any publication or
+  public presentation of work using the Licensed Materials must cite the
+  accompanying paper (see `CITATION.cff`) and state that Forma outputs were
+  used." The paper's citation is in [`CITATION.cff`](../CITATION.cff).
+
+### Getting access
+
 Both gates are **automatic** — any Hugging Face account can accept the terms
-and get immediate access. Authenticate once with `huggingface-cli login` (or
-set `HF_TOKEN`), then:
+and get immediate access. Accept them on both repositories, install the client
+and authenticate once:
 
 ```bash
 pip install -e '.[data]'
+hf auth login            # huggingface_hub 1.x; older versions: huggingface-cli login. Or set HF_TOKEN
 ```
+
+`build` and `report-drift` name the cause when a fetch fails. If the Hub cannot
+be reached, `build` exits 2 and `report-drift` reports NOT VERIFIED (exit 3),
+naming the network as the reason (or FAIL, exit 1, if something in the build has
+definitely failed anyway). A 404 is reported as the repository not containing
+the file or revision. If the Hub answers with an HTTP error such as
+429 (rate limited), the message says "answered HTTP 429", with the same exit
+codes: wait, or authenticate (`HF_TOKEN`) for a higher limit. Neither case is a reason to build with
+`--reg-stats estimate`.
 
 > **Coarseness is not the test.** Six aggregate moments over a 600,000-row
 > column reveal nothing firm-level — but they are still *derived* from a
@@ -159,6 +203,10 @@ from your own pull:
 ```bash
 python scripts/build_usd_truth.py --compustat your_fundq.parquet --out data/usd_truth.parquet
 ```
+
+In this panel `quarter` is the **realized** quarter, not the origin;
+`--quarter-column target_quarter` writes it under that name. To submit dollar
+forecasts of your own, see [dollar-forecasts.md](dollar-forecasts.md).
 
 **Do not merge raw Compustat columns against those forecasts.** 26 of the 78
 targets either do not exist under those names or do not mean the same thing

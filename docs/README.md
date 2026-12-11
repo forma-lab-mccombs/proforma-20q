@@ -4,9 +4,10 @@ Guides to using the benchmark:
 
 - [building.md](building.md): WRDS access, building the data, and the build's details.
 - [reproducing.md](reproducing.md): the reference baselines, checking your build, and the paper's pooled tables.
-- [evaluating-an-llm.md](evaluating-an-llm.md): running and scoring a new LLM with `proforma20q llm`.
+- [evaluating-an-llm.md](evaluating-an-llm.md): running and scoring a new LLM with `proforma20q llm`, and entering the LLM track.
+- [dollar-forecasts.md](dollar-forecasts.md): submitting a model that forecasts in dollars.
 - [data-and-licensing.md](data-and-licensing.md): licensing, released artifacts, and companion releases.
-- [../SUBMISSION.md](../SUBMISSION.md): the forecast file format and adding a model to the leaderboard.
+- [../SUBMISSION.md](../SUBMISSION.md): the forecast file format, reading the `evaluate` output, and adding a model to the leaderboard.
 
 The rest of this page describes the technical documentation PDF and the LLM prompts.
 
