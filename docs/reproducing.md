@@ -21,7 +21,9 @@ measurement. **ElasticNet's memory scales with your core count.** Its CV grid
 runs with `n_jobs=-1`, and each worker holds its own ~2.4 GB copy of the
 fold. On a 32-thread, 64 GB workstation it ran out of memory within two
 minutes. Cap the workers before running it, e.g. `LOKY_MAX_CPU_COUNT=6`, and
-budget roughly 10 GB plus 2.5 GB per worker. For a
+budget roughly 10 GB plus 2.5 GB per worker. The cap matters on Windows even
+when memory is ample: with ~30 loky workers the CV grid can deadlock
+intermittently (idle workers, no progress), which a small pool avoids. For a
 quick end-to-end pipeline check, run just the fast two:
 
 ```bash
