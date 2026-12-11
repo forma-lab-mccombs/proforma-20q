@@ -740,6 +740,12 @@ def report_drift(processed_dir, suffix: str, published: dict | None = None,
         if hub_host:
             report["_hub_host"] = hub_host
         report["_pass"] = False
+        # A failure already established without the statistics (an incomplete
+        # or missing artifact of a built view, a failed comparison, a bad id
+        # map) is a FAIL whether or not the reference was reachable; the CLI
+        # reports it as FAIL (exit 1) and prints the reason above as a note.
+        report["_definite_failure"] = bool(
+            (verdicts and not all(verdicts)) or not id_ok)
     elif (verdicts and not all(verdicts)) or not id_ok:
         # a missing artifact or a permuted/missing id map is a failure whether
         # or not comparable statistics were published
