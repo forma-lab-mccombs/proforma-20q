@@ -60,7 +60,7 @@ Put your forecasts in a long frame, one row per cell:
 
 | column | meaning |
 |---|---|
-| `firm` | gvkey string, as in the truth file (a placeholder: `"000123"`). Ids are matched like the evaluator matches them, so `123`, `"000123"` and `"123.0"` are the same firm |
+| `firm` | gvkey string, as in the truth file (a placeholder: `"000123"`). Ids are matched like the evaluator matches them, so `123`, `"000123"` and `"123.0"` are the same firm; write them as zero-padded strings all the same, because the helper passes `firm` through unchanged and `validate` rejects integer ids |
 | `target` | one of the 78 items |
 | `origin` | the last quarter observed before forecasting: a quarter-end timestamp, a date string or a `Period[Q]` |
 | `horizon` | 1 to 20, in calendar quarters after the origin |

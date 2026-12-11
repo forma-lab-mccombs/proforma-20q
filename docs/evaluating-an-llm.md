@@ -36,7 +36,8 @@ proforma20q llm run --model claude-opus-5-5 --sample results/llm/llm_sample.csv 
 #    polls, collects. Safe to interrupt and rerun: answered origins are skipped
 #    and an in-flight batch is picked up from its sidecar, never resubmitted.
 #    --expect-fingerprint makes it refuse to spend anything if your sample does
-#    not hash to the pinned one (a MISMATCH in step 2 means it will refuse).
+#    not hash to the pinned one. If step 2 printed MISMATCH, stop here and read
+#    "Entering the LLM track" below before spending any API credit.
 export ANTHROPIC_API_KEY=...                 # or OPENAI_API_KEY for --model gpt-...
 proforma20q llm run --model claude-opus-5-5 --sample results/llm/llm_sample.csv \
     --expect-fingerprint 6959e3be8c6674fa
@@ -137,19 +138,23 @@ models:
 **New entries** are produced with `proforma20q llm` on the
 [camera-ready build's](reproducing.md#camera-ready-and-paper-submission-builds)
 LLM sample (fingerprint `6959e3be8c6674fa`, 2,081 origins) and are listed in
-the [LLM track](../README.md#llm-track). `llm sample --expect-fingerprint
-6959e3be8c6674fa` must print MATCH. A fresh WRDS pull is a newer Compustat
-vintage and may not reproduce the pinned fingerprint; `llm sample` then prints
-MISMATCH, and that run's scores are comparable only with runs on the same
-sample. Submit as described in
-[SUBMISSION.md](../SUBMISSION.md#adding-a-model-to-the-leaderboard).
+the [LLM track](../README.md#llm-track). A fresh WRDS pull can draw a slightly
+different sample. If `llm sample --expect-fingerprint 6959e3be8c6674fa` prints
+MISMATCH, the run would not be on the leaderboard's sample and cannot enter the
+track as is: open an issue before spending API credit. Submit as described in
+[SUBMISSION.md](../SUBMISSION.md#adding-a-model-to-the-leaderboard): give the
+sample fingerprint and your model's coverage in the PR description, and the
+maintainers record them in the leaderboard CSV (`sample` and `coverage`
+columns).
 
-**The paper's three LLM entries** were elicited and scored on the
+**The paper's three LLM entries** were elicited on the
 [paper-submission build's](reproducing.md#camera-ready-and-paper-submission-builds)
-LLM sample (fingerprint `5715abbe3f9f5c3f`, 2,103 origins, 2,161,399 cells).
-The two samples are drawn by the same design and differ only slightly in
-composition, so scores on them are close but not strictly like-for-like. The
-leaderboard marks which sample each entry used.
+LLM sample (fingerprint `5715abbe3f9f5c3f`, 2,103 origins) and then re-scored
+on the camera-ready build. The two samples are drawn by the same design and
+differ only slightly in composition, so scores on them are close but not
+strictly like-for-like. The leaderboard marks which sample each entry used: an
+LLM-track row whose sample is not the track's default carries a dagger and a
+note naming its sample.
 
 Within one sample, scores from `llm score` are directly comparable with each
 other and with Forma and the baselines, which are scored on the same cells.

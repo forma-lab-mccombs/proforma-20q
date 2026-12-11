@@ -38,8 +38,10 @@ them.
   `wrds.Connection.connect()` falls back to prompting and connecting a *second*
   time. Do not replace it with a bare `wrds.Connection(...)`.
 - **Prefer one `proforma20q download` call.** It opens one connection, pulls
-  year-by-year over it, and caches each chunk, so an interrupted pull resumes
-  from the cache (one more authentication per re-run, never one per year).
+  year-by-year over it, and caches each chunk. After an interruption that was
+  **not** an authentication failure, a re-run resumes from the cache (one more
+  authentication per re-run, never one per year). After an authentication
+  failure, stop and ask a human, as above.
   `build` needs no WRDS connection once the raw panel exists.
 - **If you must reuse a connection** from Python, `download()` is the only
   entry point that takes `connection=`. Open the connection with the
@@ -47,14 +49,18 @@ them.
 
   ```python
   from proforma20q.download import _connect_once, download
-  db = _connect_once(USER)                      # ONE attempt; raises on failure
+  db = _connect_once(USER)                      # ONE attempt with wrds 3.4.0 (see below)
   try:
       download(USER, connection=db)             # chunks internally; no new auth
   finally:
       db.close()
   ```
 
-  `_connect_once` is internal (no public equivalent exists yet). Do **not**
+  `_connect_once` is internal (no public equivalent exists yet). It makes one
+  attempt and raises on failure with wrds 3.4.0, as pinned in
+  `requirements-lock.txt`; install from the lockfile. With a `wrds` version
+  that lacks the single-attempt method it prints a warning and falls back to
+  `db.connect()`, which can prompt and connect again. Do **not**
   write your own per-year loop that calls `download()` without `connection=` —
   that is 55 separate authentications.
 - Never read, log, echo, or copy the contents of the `pgpass` file.

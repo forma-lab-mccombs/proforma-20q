@@ -38,7 +38,8 @@ is the Hugging Face client; the default build needs it after the download.
 
 **Check Hugging Face access first.** `build` downloads from WRDS (a Duo push
 and about an hour) before it fetches the gated statistics, so a closed gate
-found afterwards costs you that hour. Log in (`hf auth login`, or set
+found afterwards costs you that hour. Log in (`hf auth login` with
+huggingface_hub 1.x, `huggingface-cli login` with older versions, or set
 `HF_TOKEN`), accept the terms on both repositories, and check:
 
 ```bash

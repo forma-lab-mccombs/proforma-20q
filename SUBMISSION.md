@@ -130,10 +130,11 @@ the writers convert them on the way out.
 both score as `acme_gbm`. Use the `model_id` you will give the
 [leaderboard CSV](#adding-a-model-to-the-leaderboard) as the stem.
 
-- With `--against baselines`, a file whose stem is `naive`, `fade`,
-  `elasticnet` or `linear` is refused (exit 2) unless it is that baseline's own
-  file: it would otherwise take the baseline's row. Two files with the same
-  stem are refused too.
+- Do not use the stems `naive`, `fade`, `elasticnet` or `linear`. With
+  `--against baselines`, such a file is refused (exit 2) when that baseline's
+  own file exists in `--baseline-dir` (it would otherwise take the baseline's
+  row); when it does not, nothing stops the name, and your model is listed
+  under the baseline's name. Two files with the same stem are refused too.
 - If you carry a non-Gaussian `sigma`, keep its [density sidecar](#density-family)
   next to the parquet, named like it with `.nll.json` in place of `.parquet`.
 
@@ -248,7 +249,7 @@ ids, null keys, unknown targets or duplicate keys within a row group.
 | command | `0` | `1` | `2` |
 |---|---|---|---|
 | `validate` | the file conforms (warnings may be printed) | the file is invalid | the file cannot be read |
-| `evaluate` | scored | the common-sample invariant failed, or the scored sample is empty (no CSVs are written) | the command was refused before scoring: no truth file, a missing or unreadable forecast, a missing `--sample-mask` or `--grid-rows` file, a mask that cannot be applied, a `.npy` mask without `--grid-rows` or `--mask-is-grid-aligned`, or a file name that collides with a baseline or another file |
+| `evaluate` | scored | the common-sample invariant failed (the `--out` CSVs are still written), or the scored sample is empty (no CSVs are written) | the command was refused before scoring: no truth file, a missing or unreadable forecast, a missing `--sample-mask` or `--grid-rows` file, a mask that cannot be applied, a `.npy` mask without `--grid-rows` or `--mask-is-grid-aligned`, or a file name that collides with a baseline or another file |
 
 A score printed with exit 0 can still be on the wrong sample: the exit code
 does not look at coverage. Read the lines above.
@@ -271,7 +272,7 @@ public. For the paper's entries that is
 in forma-release, with the prompts also in [`docs/prompts/`](docs/prompts/).
 New LLM entries are produced with this package's own `proforma20q llm`
 harness on the [camera-ready build](docs/reproducing.md#camera-ready-and-paper-submission-builds)'s LLM sample, and are listed in the LLM
-track. That sample is not the one the paper's three LLM entries were scored
+track. That sample is not the one the paper's three LLM entries were elicited
 on, so the two are close but not strictly like-for-like, and the leaderboard
 marks which sample each entry used; see
 [Entering the LLM track](docs/evaluating-an-llm.md#entering-the-llm-track).
@@ -287,9 +288,7 @@ carries a footnote.
 the gated artifacts and the LLM-track files are Compustat-derived: do not commit
 or attach them ([licensing](docs/data-and-licensing.md#what-the-licences-require)).
 The PR carries your scores, the evaluate output and the md5 of the forecast
-file; say where the file is kept. A score computed on the Full-sample mask uses
-the gated artifacts, so any publication or presentation of it carries the
-attribution the licence requires.
+file; say where the file is kept.
 
 To submit:
 
@@ -340,8 +339,11 @@ To submit:
      your repository.
 
    The script stops with a message naming the row if one of these is wrong.
-   The CSV does not yet record which LLM sample an entry used; for an LLM-track
-   entry, give the sample fingerprint in the PR description.
+   Leave the optional `sample` and `coverage` columns to the maintainers: you
+   give your sample fingerprint (LLM track) and your model's coverage in the PR
+   description, and they record them in the CSV. An LLM-track row on a sample
+   other than the track's default is marked with a dagger and a note naming its
+   sample; a row with coverage under 99% gets a footnote.
 4. **In the PR description** (the template asks for each item):
    - the link to the public repository with the model and training code;
    - the exact commands, from `proforma20q build` to the forecast file and the
@@ -350,4 +352,6 @@ To submit:
      package version (`proforma20q --version`);
    - the full `evaluate` output, including `n_complete`, the `Scored sample:`
      line and the coverage lines;
+   - your model's coverage of the track's sample, from its coverage line;
+   - for the LLM track, the sample fingerprint `llm sample` printed;
    - the md5 of the forecast file and where the file is kept (not in the PR).

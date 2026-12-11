@@ -135,7 +135,8 @@ You need a **WRDS account** with **Compustat Fundamentals Quarterly** and
 > run. Driving this repo from a script or agent? Read [AGENTS.md](AGENTS.md).
 
 The default `build` and `report-drift` also fetch gated files from Hugging Face.
-Before the first build, run `hf auth login` (or set `HF_TOKEN`) and accept the
+Before the first build, log in (`hf auth login`, or set `HF_TOKEN`; older
+clients: [Getting access](docs/data-and-licensing.md#getting-access)) and accept the
 terms on the model repo [`forma-lab-mccombs/forma`](https://huggingface.co/forma-lab-mccombs/forma)
 and the dataset repo [`forma-lab-mccombs/proforma-20q-artifacts`](https://huggingface.co/datasets/forma-lab-mccombs/proforma-20q-artifacts).
 
@@ -149,8 +150,9 @@ proforma20q report-drift                          # PASS/FAIL against the canoni
 The build prints an md5 `mismatch` for every artifact. **That is expected**:
 Compustat is revised, so a fresh pull is never bit-identical. `report-drift` is
 the check with a real verdict. Outputs land in `data/processed/`; the tabular
-test file doubles as the ground truth. With less than ~32 GB of RAM, build the
-two views in separate runs ([how](docs/building.md#on-a-machine-with-less-memory)).
+test file doubles as the ground truth. The default build peaks near 29 GB and
+does not fit on a 34 GB machine; with less than 64 GB, build the two views in
+separate runs ([how](docs/building.md#on-a-machine-with-less-memory)).
 Costs, flags and pitfalls: [docs/building.md](docs/building.md).
 
 ### 4. Run the baselines and score your model

@@ -44,8 +44,8 @@ Two builds of the benchmark appear in these docs.
 - **The paper-submission build** is the earlier build used by the version of
   the paper first submitted. Some measurements quoted here were taken on it
   (the download time, the linear-family timings), and the paper's three LLM
-  entries were elicited on its LLM sample
-  ([details](evaluating-an-llm.md#entering-the-llm-track)).
+  entries were elicited on its LLM sample and then re-scored on the
+  camera-ready build ([details](evaluating-an-llm.md#entering-the-llm-track)).
 
 ## Reproducing the canonical build
 

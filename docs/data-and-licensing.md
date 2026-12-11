@@ -48,26 +48,35 @@ Apache-2.0 and governs the code alone.
 
 ### What the licences require
 
-A summary for orientation; the licence texts in the two gated repositories are
-what govern.
+The licence text shipped as `LICENSE.md` in each gated repository governs:
+[`forma-lab-mccombs/forma`](https://huggingface.co/forma-lab-mccombs/forma) (plain
+variant) and
+[`forma-lab-mccombs/proforma-20q-artifacts`](https://huggingface.co/datasets/forma-lab-mccombs/proforma-20q-artifacts)
+(WRDS-Conditioned variant). This section is a plain-language summary, not the
+licence. Quotations are from the dataset repository's text (version 1.0).
 
-- **Non-commercial research use only.** Both variants exclude use by or on
-  behalf of a commercial entity, and use in any commercial product or service,
-  including investment, trading or advisory activity. For commercial licensing,
-  the licence text names UT Discovery to Impact (`ip@discoveries.utexas.edu`).
-- **Your own Compustat licence (dataset repository).** The dataset licence
-  conditions every right on your holding a current Compustat licence, through
-  WRDS or from S&P Global, for as long as you use the files. That covers the
-  Full-sample mask and its row index, the released forecasts and the drift
-  statistics: a Hugging Face account lets you download them, but does not by
-  itself let you use them.
-- **No redistribution.** Do not commit, attach or re-host the gated files.
-  Publishing aggregate results computed with them, such as evaluation metrics,
-  is permitted as long as no firm-level value is disclosed.
-- **Attribution.** Any publication or public presentation of work that uses
-  these files must cite the paper ([`CITATION.cff`](../CITATION.cff)) and state
-  that Forma outputs were used. A leaderboard score computed on the Full-sample
-  mask uses them.
+- **Non-commercial research use only**, for both variants. The dataset licence
+  (§1) says: "Use by or on behalf of a commercial entity, or in the development,
+  testing, marketing, or operation of any commercial product or service —
+  including any investment, trading, or advisory activity — is **not**
+  Non-Commercial Research Use." For commercial licensing enquiries, the licence
+  names "UT Discovery to Impact at `ip@discoveries.utexas.edu`".
+- **Your own Compustat/WRDS entitlement for the dataset repository's files**
+  (the Full-sample mask and its row index, the released forecasts, the drift
+  statistics). The dataset licence (§3): "Your rights under Section 2 are
+  conditioned on your holding, for the entire period of your use, a current and
+  valid licence to the relevant Compustat data through WRDS or directly from
+  S&P Global Market Intelligence." A Hugging Face account lets you download the
+  files; it does not by itself give you that entitlement.
+- **No redistribution.** Do not commit, attach or re-host the gated files. The
+  dataset licence (§4) adds: "Publishing aggregate research results — tables,
+  figures, summary statistics, and evaluation metrics computed from the
+  Licensed Materials — is permitted and encouraged, provided those results do
+  not disclose firm-level values from the Underlying Data."
+- **Attribution required.** The dataset licence (§5): "Any publication or
+  public presentation of work using the Licensed Materials must cite the
+  accompanying paper (see `CITATION.cff`) and state that Forma outputs were
+  used." The paper's citation is in [`CITATION.cff`](../CITATION.cff).
 
 ### Getting access
 
@@ -77,7 +86,7 @@ and authenticate once:
 
 ```bash
 pip install -e '.[data]'
-hf auth login            # or set HF_TOKEN; `huggingface-cli login` no longer works
+hf auth login            # huggingface_hub 1.x; older versions: huggingface-cli login. Or set HF_TOKEN
 ```
 
 `build` and `report-drift` name the cause when a fetch fails. If the Hub cannot
