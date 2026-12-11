@@ -9,9 +9,10 @@ than the one whose md5 pins are being kept -- that is
 what happened for the paper-submission-build file, whose release build was deleted
 before its statistics were captured. The camera-ready file has no such gap: its
 statistics were computed from the canonical camera-ready build itself (the
-internal builder's output, the same files ``checksums.json`` pins), which this
-package's builder reproduces with zero row delta and worst |dsd| 1e-06 (README, "Calibration,
-measured"). ``column_stats`` are order-invariant per-column aggregates, so the
+authors' research pipeline's output, the same files ``checksums.json`` pins),
+which this package's builder reproduces with zero row delta and worst |dsd|
+1e-06 (docs/reproducing.md, "Calibration"). ``column_stats`` are order-invariant
+per-column aggregates, so the
 two builders' differing row order is irrelevant.
 
 The statistics are Compustat-derived, so they do NOT go into the Apache-2.0

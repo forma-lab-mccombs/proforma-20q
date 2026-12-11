@@ -1,5 +1,15 @@
 # Documentation
 
+Guides to using the benchmark:
+
+- [building.md](building.md): WRDS access, building the data, and the build's details.
+- [reproducing.md](reproducing.md): the reference baselines, checking your build, and the paper's pooled tables.
+- [evaluating-an-llm.md](evaluating-an-llm.md): running and scoring a new LLM with `proforma20q llm`.
+- [data-and-licensing.md](data-and-licensing.md): licensing, released artifacts, and companion releases.
+- [../SUBMISSION.md](../SUBMISSION.md): the forecast file format and adding a model to the leaderboard.
+
+The rest of this page describes the technical documentation PDF and the LLM prompts.
+
 ## `release_documentation.pdf`
 
 Detailed technical documentation for the ProForma-20Q benchmark and the Forma
@@ -56,8 +66,8 @@ whether the file is checked out with LF or CRLF endings.
 `tests/test_prompt_hashes.py` enforces both anchors in CI, so a prompt cannot
 drift from its documented hash silently.
 
-> **Since the LLM track (`proforma20q llm`, see the README section "Evaluating an
-> LLM") the package ships its own copies of these two prompts**
+> **Since the LLM track (`proforma20q llm`, see
+> [Evaluating an LLM](evaluating-an-llm.md)) the package ships its own copies of these two prompts**
 > (`src/proforma20q/llm/prompts/`; byte-exact copies of the paper harness's
 > files, CRLF line endings; identical to the files here after loading) and loads
 > them exactly as described above; `tests/test_llm_prompt.py` checks both. The

@@ -29,7 +29,7 @@ classifiers = [
 # and pandas 3). For a BIT-EXACT canonical rebuild (whose md5s match the
 # published checksums) install the pinned lockfile instead:
 #     pip install -r requirements-lock.txt
-# See README "Reproducing the canonical build".
+# See docs/reproducing.md, "Reproducing the canonical build".
 dependencies = [
     "numpy<3",
     "pandas>=2,<4",
@@ -48,8 +48,7 @@ wrds = ["wrds"]
 # The Hugging Face client is only needed to fetch the gated Compustat-derived
 # artifacts (`build --reg-stats canonical`, `report-drift`, and
 # scripts/download_artifacts.py). `validate` and `evaluate` against examples/
-# are credential-free and never import it -- see README "Code and data are
-# licensed separately".
+# are credential-free and never import it -- see docs/data-and-licensing.md.
 data = ["huggingface_hub>=0.23"]
 # The LLM track (`proforma20q llm run`): the Anthropic SDK for sync Claude calls
 # and httpx for the native batch APIs and OpenAI. Sampling, prompt rendering,

@@ -26,9 +26,9 @@ Notes:
   to float32; for a full-coverage submission use
   `proforma20q.schema.write_forecast_blocks` instead (see *How big a submission
   is*).
-- The internal Forma column names `firm_id` / `quarter` / `forecast_horizon` are
-  accepted as aliases and normalized on read, so research-repo forecast files
-  score without conversion.
+- Forma's column names `firm_id` / `quarter` / `forecast_horizon` are accepted
+  as aliases and normalized on read, so the released Forma forecast files score
+  without conversion.
 - One row per `(firm, target, origin, horizon)`. Duplicates keep the first;
   missing cells are simply absent (they drop out of the common sample).
 
@@ -167,3 +167,56 @@ Per aggregation level (`global` / `by_target` / `by_horizon` /
 A cell scores for everyone only if the truth, the baseline, and **every** compared
 model's prediction are all finite (the strict common-sample inner join); a
 self-check asserts each model's `n_metric` equals the block's `n_complete`.
+
+## Adding a model to the leaderboard
+
+**Entries must publish their code.** Every leaderboard row links to a public
+repository that specifies the model and its training: the model code, the
+training code and configuration, and the steps to go from a `proforma20q build`
+to your forecast file. The repository may use any licence that lets others read
+and run the code for research.
+[`forma-lab-mccombs/forma-release`](https://github.com/forma-lab-mccombs/forma-release)
+shows what that looks like. A score alone, or one backed only by a paper, is not
+listed.
+
+**Exception: prompted LLMs (LLM track).** A closed model can enter the LLM
+track if its prompts and the harness that queries it and parses its answers are
+public. For the current entries that is
+[`scripts/llm`](https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm)
+in forma-release, with the prompts also in [`docs/prompts/`](docs/prompts/).
+A new LLM run with this package's own `proforma20q llm` harness meets the rule
+as it stands; see [Evaluating an LLM](docs/evaluating-an-llm.md).
+
+To submit:
+
+1. **Score on the Full sample** so your number is comparable with the
+   leaderboard's:
+
+   ```bash
+   python scripts/download_artifacts.py --out data/artifacts \
+       --only full_sample_mask_bits.npy full_sample_grid_rows.parquet
+   proforma20q evaluate my_forecasts.parquet --against baselines \
+       --sample-mask data/artifacts/full_sample_mask_bits.npy \
+       --grid-rows   data/artifacts/full_sample_grid_rows.parquet
+   ```
+
+   Note the `n_complete` it prints. On a fresh WRDS pull it is usually a little
+   below the canonical 379,859,933 cells, because Compustat revises its history
+   ([details](docs/reproducing.md#reproducing-the-papers-pooled-tables)). If your
+   model cannot cover the Full sample, open an issue before submitting.
+2. **Open a pull request** that adds your rows to
+   [`docs/leaderboard/leaderboard.csv`](docs/leaderboard/leaderboard.csv) and
+   re-runs `python scripts/make_leaderboard.py`. Add an `r2` row, plus an `mae`
+   row if you have a median forecast. In the CSV:
+   - `cells` is the track's canonical sample size (379,859,933 for the Full
+     track), the same on every row. Do not put your own `n_complete` there.
+   - `family` is one of `Forma`, `Machine learning`, `Statistical`,
+     `Foundation model` or `Frontier LLM`. Propose a new one in the PR if none
+     fits.
+   - `description` is a few words shown under the name, and `link` points to
+     your repository.
+
+   The script stops with a message naming the row if one of these is wrong.
+3. **In the PR description**, give the link to your repository, your
+   `n_complete`, the md5 of your forecast file, and the exact commands that
+   produced it.

@@ -26,7 +26,7 @@
 #
 # THE SUPPORTED CHECK is `proforma20q report-drift`, which compares published
 # per-column distribution statistics against your build and returns PASS/FAIL
-# against documented thresholds. See README, "Reproducing the canonical build".
+# against documented thresholds. See docs/reproducing.md, "Reproducing the canonical build".
 #
 # Frozen from the audit machine (Python 3.12.4, Windows). Feature-column
 # imputation uses scipy.linalg.eigh, whose last-bit results depend on the
