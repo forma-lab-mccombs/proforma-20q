@@ -252,8 +252,8 @@ in z) and take half the distance between them as `sigma`. The helper refuses a
 | Year-to-date items and their de-cumulation | `configs/ytd_features.yaml`; `build.py` `convert_ytd_to_quarterly` |
 | Computed items | `build.py` `_computed_definitions`, `add_computed_features` |
 | Signs, and the identities that link the items | the glossary in [`prompts/llm_benchmark_v8_system.txt`](prompts/llm_benchmark_v8_system.txt) (the sign column of each row); `llm/identities.py` `derive_all` |
-| Dollar truth panel | `scripts/build_usd_truth.py` |
-| The LLM track's own dollar conversion | `llm/score.py` (`RegStatLookup`, `reg_value`) |
+| Dollar truth panel | `scripts/build_usd_truth.py`; [data-and-licensing.md](data-and-licensing.md#dollar-space-forecasts-and-the-truth-panel-they-merge-against) |
+| The LLM track's own dollar conversion | `llm/score.py` (`RegStatLookup`, `reg_value`); [evaluating-an-llm.md](evaluating-an-llm.md) |
 
 The helper uses the same statistics lookup as the LLM track. It differs from it
 in two details, both taken from the build: it divides by `sigma` where the LLM
