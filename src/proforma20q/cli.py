@@ -6,6 +6,7 @@
     proforma20q evaluate  my_forecasts.parquet [--against baselines]
     proforma20q validate  my_forecasts.parquet        # submission-schema check
     proforma20q report-drift                          # vintage divergence vs canonical checksums
+    proforma20q llm sample|prompts|run|score|cost     # evaluate an LLM on the LLM sample
 
 No Compustat-derived data ships with this package. The canonical regularization
 statistics, the coverage mask and its row index, and the canonical per-column
@@ -441,6 +442,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="compare against a reference build directory instead of the "
                         "published checksums")
     r.set_defaults(func=cmd_report_drift)
+
+    # The LLM track. Its parser imports nothing heavy; provider clients are
+    # imported only when `llm run` actually calls a model.
+    from .llm.cli import add_llm_parser
+    add_llm_parser(sub)
 
     return p
 
