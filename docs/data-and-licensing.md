@@ -82,7 +82,9 @@ hf auth login            # or set HF_TOKEN; `huggingface-cli login` no longer wo
 
 `build` and `report-drift` name the cause when a fetch fails. If the Hub cannot
 be reached, `build` exits 2 and `report-drift` reports NOT VERIFIED (exit 3),
-naming the network as the reason. If the Hub answers with an HTTP error such as
+naming the network as the reason (or FAIL, exit 1, if something in the build has
+definitely failed anyway). A 404 is reported as the repository not containing
+the file or revision. If the Hub answers with an HTTP error such as
 429 (rate limited), the message says "answered HTTP 429", with the same exit
 codes: wait, or authenticate (`HF_TOKEN`) for a higher limit. Neither case is a reason to build with
 `--reg-stats estimate`.

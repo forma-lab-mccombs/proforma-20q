@@ -153,9 +153,9 @@ separately (`--which tabular`, then `--which tuple`).
 | code | meaning |
 |---|---|
 | `0` | success (for `report-drift`: PASS, for the views that were built) |
-| `1` | authentication failure; invalid forecast file (`validate`); common-sample invariant violated or an empty scored sample (`evaluate`); `report-drift` **FAIL**: drift beyond a threshold, an artifact missing from a view that was built, a view whose build did not finish (`incomplete`), or an id-map mismatch |
+| `1` | authentication failure; invalid forecast file (`validate`); common-sample invariant violated or an empty scored sample (`evaluate`); `report-drift` **FAIL**: drift beyond a threshold, an artifact missing from a view that was built, a view whose build did not finish (`incomplete`), or an id-map mismatch — even when the canonical statistics could not be fetched |
 | `2` | precondition missing: no build present, no raw panel, canonical statistics unobtainable (network, HTTP error, gate, or a local file that fails the pin), `--reg-stats <path>` not found; `report-drift` **NOT COMPARED** (nothing to compare); for `evaluate`, a missing or unreadable forecast, a missing `--sample-mask`/`--grid-rows` file or a mask that cannot be applied, a `.npy` mask without `--grid-rows`/`--mask-is-grid-aligned`, or a forecast whose name collides with a baseline or another forecast |
-| `3` | `report-drift` **NOT VERIFIED**: the canonical statistics could not be fetched or do not apply to this build |
+| `3` | `report-drift` **NOT VERIFIED**: the canonical statistics could not be fetched or do not apply to this build, and nothing has definitely failed (a definite failure is `1`, with the fetch problem printed as a note) |
 
 When checking exit status in a shell, **do not read `$?` after a pipeline** —
 `cmd | tail` reports `tail`'s status. Redirect to a file, or use

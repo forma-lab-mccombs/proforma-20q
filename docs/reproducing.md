@@ -109,17 +109,17 @@ bit-identical to the canonical snapshot (the camera-ready build).
    | exit | verdict | meaning |
    |:-:|---|---|
    | `0` | PASS | every view that was built is inside the thresholds |
-   | `1` | FAIL | drift beyond a threshold, an artifact missing from a view that was built, a view whose build call did not finish (`incomplete`), or an id-map mismatch |
+   | `1` | FAIL | drift beyond a threshold, an artifact missing from a view that was built, a view whose build call did not finish (`incomplete`), or an id-map mismatch. A definite failure is FAIL even when the canonical statistics could not be fetched; the reason they could not is printed as a note |
    | `2` | NOT COMPARED | nothing was compared: no build present, a tag the reference does not describe, no tabular view, or a reference with nothing comparable. A missing precondition, not a verdict on the build |
-   | `3` | NOT VERIFIED | the canonical statistics could not be fetched (network, gate, HTTP error) or do not apply to this build |
+   | `3` | NOT VERIFIED | the canonical statistics could not be fetched (network, gate, HTTP error) or do not apply to this build, and nothing has definitely failed |
 
    Only the views that were built are judged. After a tabular-only build the
    tuple view is listed as `not built` and the verdict reads `PASS (tabular
    view only)`; see [On a machine with less memory](building.md#on-a-machine-with-less-memory).
 
    > If the canonical statistics cannot be fetched, the verdict is **NOT
-   > VERIFIED** and the command exits 3. A network failure is named as the
-   > reason. It never degrades to a pass
+   > VERIFIED** and the command exits 3, unless something has definitely
+   > failed (then FAIL, exit 1). A network failure is named as the reason. It never degrades to a pass
    > or a quietly skipped step: the promise is *verified by published
    > checksums*, so an unreachable reference means unverified, and a check the
    > user believes ran but did not is worse than no check.

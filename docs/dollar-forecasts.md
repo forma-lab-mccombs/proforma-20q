@@ -60,7 +60,7 @@ Put your forecasts in a long frame, one row per cell:
 
 | column | meaning |
 |---|---|
-| `firm` | gvkey string, as in the truth file (a placeholder: `"000123"`) |
+| `firm` | gvkey string, as in the truth file (a placeholder: `"000123"`). Ids are matched like the evaluator matches them, so `123`, `"000123"` and `"123.0"` are the same firm |
 | `target` | one of the 78 items |
 | `origin` | the last quarter observed before forecasting: a quarter-end timestamp, a date string or a `Period[Q]` |
 | `horizon` | 1 to 20, in calendar quarters after the origin |
@@ -131,6 +131,7 @@ counts it:
 |---|---|
 | `n_no_scale` | no usable size proxy for that `(firm, origin)`: the firm-quarter is not in the build, or `origin` is not really the origin |
 | `n_no_stats` | no statistics for that `(target, origin quarter)` |
+| `n_nan_stats` | the statistics for that `(target, origin quarter)` have a `NaN` `mu` or `sigma` (also warned with `UsdConversionWarning`) |
 | `n_nonfinite_input` | the dollar forecast was `NaN` or infinite |
 
 A `NaN` prediction is not scored. It also removes that cell from the common
