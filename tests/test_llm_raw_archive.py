@@ -102,7 +102,7 @@ def _resp(run_dir):
 # 1. the raw payload is on disk before anything is extracted from it
 # ---------------------------------------------------------------------------
 def test_sync_raw_payload_is_archived_verbatim_and_linked(build):
-    body = chat_body(logprobs=None, some_new_field={"nested": [1, 2.5, "x y"]})
+    body = chat_body(logprobs=None, some_new_field={"nested": [1, 2.5, "x\u2028y"]})
     p = openai_sync(lambda n, req: body)
     R.run(_cfg(build, mode="sync", limit=3), p)
     run_dir = _run_dir(build, GPT)
@@ -315,7 +315,7 @@ def test_reparse_all_updates_changed_fields_and_never_trades_text_for_none(build
 def _msg_line(cid, text=ANSWER):
     return {"custom_id": cid, "result": {"type": "succeeded", "message": {
         "id": "msg_1", "role": "assistant", "stop_reason": "end_turn",
-        "content": [{"type": "thinking", "thinking": "hm hm", "signature": "s"},
+        "content": [{"type": "thinking", "thinking": "hm\u2028hm", "signature": "s"},
                     {"type": "text", "text": text}],
         "usage": {"input_tokens": 1000, "output_tokens": 2000,
                   "cache_read_input_tokens": 500, "cache_creation_input_tokens": 0}}}}
@@ -372,7 +372,7 @@ def test_batch_output_is_saved_verbatim_then_parsed_from_the_file(build):
         assert raw["raw"] == _msg_line(rec["custom_id"]) and raw["batch_id"] == "msgbatch_1"
         assert raw["kind"] == "batch" and raw["source"] == f"{saved.name}:{i + 1}"
         assert rec["raw_id"] == raw["raw_id"] and rec["batch_id"] == "msgbatch_1"
-        assert rec["completion"] == ANSWER and rec["thinking"] == "hm hm"
+        assert rec["completion"] == ANSWER and rec["thinking"] == "hm\u2028hm"
     b = json.loads((run_dir / R.BATCH_SIDECAR).read_text())["batches"][0]
     assert b["collected"] and b["output_files"] == [saved.name] and b["n_succeeded"] == n
     assert b["final_status"]["processing_status"] == "ended"           # the provider's own object
@@ -670,13 +670,13 @@ def test_every_record_is_flushed_and_fsynced(build, monkeypatch):
 def test_append_after_a_torn_last_line_starts_a_new_line(tmp_path):
     f = tmp_path / "responses.jsonl"
     f.write_bytes(b'{"custom_id": "a", "completion": "x"}\n{"custom_id": "b", "compl\xc3')
-    A.JsonlAppender(f).append({"custom_id": "c", "completion": "y z"})
+    A.JsonlAppender(f).append({"custom_id": "c", "completion": "y\u2028z"})
     out = A.JsonlAppender(f)
     out.append({"custom_id": "d", "completion": "\ud83d"})            # a lone surrogate
     out.append({"custom_id": "e", "completion": "w"})
     recs = R.read_archive(f)
     assert [r["custom_id"] for r in recs] == ["a", "c", "d", "e"]     # only the torn line is lost
-    assert recs[1]["completion"] == "y z" and recs[2]["completion"] == "\ud83d"
+    assert recs[1]["completion"] == "y\u2028z" and recs[2]["completion"] == "\ud83d"
     assert f.read_bytes().count(b"\n") == 5
 
 
@@ -807,7 +807,7 @@ def _sse(events):
 
 
 def _events(text_delta=None):
-    text_delta = text_delta or {"type": "text_delta", "text": "Q1: a=1 Q2: a=2"}
+    text_delta = text_delta or {"type": "text_delta", "text": "Q1: a=1\u2028Q2: a=2"}
     return [
         {"type": "message_start", "message": {"id": "m", "role": "assistant", "content": [],
                                               "usage": {"input_tokens": 7, "output_tokens": 1}}},
@@ -837,10 +837,10 @@ def test_gateway_stream_archives_the_message_and_its_events(tmp_path):
     body = _sse(_events())
     p = _gateway(body, raw_archive.write)
     c = p.complete("SYS", "USER", "cid1")
-    assert c.text == "Q1: a=1 Q2: a=2" and not c.unparsed          # U+2028 did not cut the line
+    assert c.text == "Q1: a=1\u2028Q2: a=2" and not c.unparsed          # U+2028 did not cut the line
     (rec,) = _raw(tmp_path)
     assert rec["raw_id"] == c.raw_id and rec["via"] == "http-sse" and rec["http_status"] == 200
-    assert rec["raw"]["content"] == [{"type": "text", "text": "Q1: a=1 Q2: a=2"}]
+    assert rec["raw"]["content"] == [{"type": "text", "text": "Q1: a=1\u2028Q2: a=2"}]
     assert rec["raw"]["usage"]["output_tokens"] == 9
     lines = A.unpack_lines(rec["sse_gzip_b64"])
     assert "\n".join(lines) + "\n" == body.replace("\r\n", "\n")        # every event, verbatim
