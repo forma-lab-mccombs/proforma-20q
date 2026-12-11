@@ -109,16 +109,43 @@ def cmd_build(args) -> int:
               "will NOT be comparable to the published numbers -- pass "
               "--reg-stats canonical for that.")
     elif reg_stats == "canonical":
-        from .config import CANONICAL_TAG, ensure_canonical_reg_stats
-        from .gated import GatedArtifactError
+        from .config import CANONICAL_TAG, REG_STATS_MD5, ensure_canonical_reg_stats
+        from .gated import (GatedArtifactError, HubHTTPError, HubUnreachableError,
+                            LocalArtifactMismatchError)
         # `--tag` names the OUTPUT dataset; the canonical statistics are a fixed
         # published artifact. Only look for a tag-specific one if it exists,
         # otherwise pin the published camera-ready set -- building a differently-tagged
         # dataset in the published target space is a legitimate thing to want.
         # The statistics are Compustat-derived and therefore gated rather than
-        # bundled; this downloads and md5-verifies them on first use.
+        # bundled; this downloads and md5-verifies them on first use. A local
+        # copy is md5-checked against the same pin, so whatever comes back
+        # here IS the published file.
         try:
             reg_stats = ensure_canonical_reg_stats(args.tag or CANONICAL_TAG)
+        except HubUnreachableError as e:
+            # A network problem, not a closed gate and not a changed repository.
+            # The remedy is to get the request through -- never to build in a
+            # different target space, so no alternative is offered here.
+            print(f"The build did not start: could not reach Hugging Face ({e.host}) "
+                  f"for the canonical\nregularization statistics.\n\n{e}\n\n"
+                  f"Nothing was built. Re-run once the Hub is reachable -- the file "
+                  f"is small and is cached\nafter the first successful fetch. If you "
+                  f"already hold the published file, pass it as\n`--reg-stats <path>`; "
+                  f"the build records whether its md5 matches the published pin.",
+                  file=sys.stderr)
+            return 2
+        except HubHTTPError as e:
+            # The Hub answered and refused (a rate limit, a 400, ...). Like the
+            # network case, the file is fine and the remedy is to re-run --
+            # not to build in a different target space.
+            print(f"The build did not start: Hugging Face ({e.host}) answered HTTP "
+                  f"{e.status} for the canonical\nregularization statistics.\n\n{e}\n\n"
+                  f"Nothing was built. Re-run once the Hub accepts the request.",
+                  file=sys.stderr)
+            return 2
+        except LocalArtifactMismatchError as e:
+            print(f"The build did not start.\n\n{e}", file=sys.stderr)
+            return 2
         except GatedArtifactError as e:
             print(f"{e}\n\n"
                   f"Alternatively pass `--reg-stats estimate` to re-estimate from your\n"
@@ -127,7 +154,26 @@ def cmd_build(args) -> int:
                   file=sys.stderr)
             return 2
         print(f"Reg-stats: PINNED to the published canonical statistics "
-              f"({Path(reg_stats).name}).")
+              f"({Path(reg_stats).name}, md5 {REG_STATS_MD5} verified).")
+    else:
+        # An explicit file. Whether it is the published target space is decided
+        # by its bytes, not by this flag: the build hashes it against the
+        # published pin and records the answer in its provenance sidecar.
+        from .config import reg_stats_file_is_canonical
+        if not Path(reg_stats).is_file():
+            print(f"--reg-stats: no such file: {reg_stats}\n"
+                  f"(expected `canonical`, `estimate`, or a path to a "
+                  f"regularization_stats parquet)", file=sys.stderr)
+            return 2
+        matches, got = reg_stats_file_is_canonical(reg_stats)
+        if matches:
+            print(f"Reg-stats: {reg_stats} (md5 {got}) matches the published "
+                  f"canonical pin -- this is the published target space.")
+        else:
+            print(f"Reg-stats: CUSTOM statistics from {reg_stats} (md5 {got}).\n"
+                  f"  This file does NOT match the published canonical pin, so your "
+                  f"targets will NOT be\n  comparable to the published numbers -- "
+                  f"pass --reg-stats canonical for that.")
 
     which = tuple(w.strip() for w in args.which.split(",") if w.strip())
     build(raw_path, out_dir=args.out, dataset_tag=args.tag, which=which,
@@ -135,7 +181,13 @@ def cmd_build(args) -> int:
 
     suffix = _default_suffix(args.tag)
     if args.report_drift:
-        return _print_drift(args.out, suffix, args.reference)
+        rc = _print_drift(args.out, suffix, args.reference)
+        if rc == 2:
+            # The artifacts are on disk; only the report could not be produced.
+            print("The build itself completed; the drift report requested with "
+                  "--report-drift could not be produced (see above).",
+                  file=sys.stderr)
+        return rc
     if not args.no_verify:
         _print_verify(args.out, suffix)
     return 0
@@ -309,11 +361,25 @@ def _print_verify(processed_dir, suffix) -> None:
         print(f"\nChecksum verify: {rep['_note']} (skipping).")
         return
     print("\n=== Checksum verification (bit-exact) ===")
+    not_built, incomplete = set(), set()
     for name, r in rep.items():
         if name == "all_match":
             continue
-        print(f"  {r.get('status', '?'):>9}  {name}")
+        status = r.get("status", "?")
+        if status == "not_built":
+            not_built.add(name.split("_", 1)[0])
+        elif status == "incomplete":
+            incomplete.add(name.split("_", 1)[0])
+        print(f"  {status.replace('_', ' '):>9}  {name}")
     print(f"  ALL MATCH: {rep['all_match']}")
+    if incomplete:
+        print(f"  ({', '.join(sorted(incomplete))} view INCOMPLETE -- a build call "
+              f"started it and did not finish;\n  its files are partial or stale. "
+              f"Rebuild it.)")
+    if not_built:
+        print(f"  ({', '.join(sorted(not_built))} view not built in this directory -- "
+              f"`not built` is not a mismatch, but a build without\n  a view cannot "
+              f"match the whole published build.)")
     if not rep["all_match"]:
         # Expected on any fresh WRDS pull (Compustat is revised; see README).
         # Without this pointer, the last thing a ~50-minute build prints is a
@@ -325,29 +391,75 @@ def _print_verify(processed_dir, suffix) -> None:
 
 
 def _print_drift(processed_dir, suffix, reference=None) -> int:
+    """Print the drift report; return its exit code.
+
+    ====  ==================================================================
+    0     PASS -- every view that was built is inside the thresholds
+    1     FAIL -- drift beyond a threshold, an artifact missing from a view
+          that was built, a view a build call started and did not finish
+          (``incomplete``), or an id-map mismatch
+    2     nothing was compared -- no build here, a tag the reference does not
+          describe, no tabular view to compare, or a reference with nothing
+          comparable. A missing precondition, not a verdict on the build
+    3     NOT VERIFIED -- the canonical statistics could not be fetched (the
+          network, the gate) or do not apply, so no comparison was performed
+    ====  ==================================================================
+
+    Only 0 means the build was checked and passed. 1 is the only code that is
+    a finding about the build's contents.
+    """
+    from .build import provenance_lines, provenance_is_mixed, target_space
     from .checksums import reference_record, report_drift
 
     published = reference_record(reference, suffix) if reference else None
     rep = report_drift(processed_dir, suffix, published)
     artifacts = {k: v for k, v in rep.items() if not k.startswith("_")}
-    # A published artifact with no local file reads as "missing"; anything else
-    # is a file that exists on disk. Zero local files == nothing was built, which
-    # must be an explicit error, not a green (empty) "no drift" report.
-    present = [name for name, r in artifacts.items() if r.get("status") != "missing"]
+    # A published artifact with no local file reads as "missing" (or "not_built"
+    # for a view never written); anything else is a file that exists on disk.
+    # Zero local files == nothing was built, which must be an explicit error,
+    # not a green (empty) "no drift" report.
+    present = [name for name, r in artifacts.items()
+               if r.get("status") not in ("missing", "not_built")]
     if not present:
         if rep.get("_note") and not artifacts:
-            print(f"\nDrift report: {rep['_note']}")
-            return 0
+            # Nothing was compared (a tag the reference does not describe, or an
+            # unpopulated reference). That used to exit 0 -- the same code as
+            # PASS -- for a run that checked nothing.
+            print(f"\nDrift report: NOT COMPARED -- {rep['_note']}\n"
+                  f"No drift verdict was produced; this is not a pass.",
+                  file=sys.stderr)
+            return 2
         print(f"no built artifacts found under {processed_dir} -- run `proforma20q build` "
               f"first", file=sys.stderr)
         return 2
 
-    against = f"reference build {reference}" if reference else "canonical checksums"
-    print(f"\n=== Vintage-drift report (vs {against}) ===")
+    if reference:
+        print(f"\n=== Vintage-drift report (relative to LOCAL reference build "
+              f"{reference} -- not the published canonical statistics) ===")
+    else:
+        print("\n=== Vintage-drift report (vs canonical checksums) ===")
+
+    # Which target space the build says it is in, before any verdict about it.
+    if rep.get("_provenance_error"):
+        print(f"  this build provenance: UNREADABLE -- {rep['_provenance_error']}\n"
+              f"    target space : UNKNOWN")
+    else:
+        for line in provenance_lines(rep.get("_provenance"), label="this build"):
+            print(line)
+    if reference:
+        if rep.get("_reference_provenance_error"):
+            print(f"  reference build provenance: UNREADABLE -- "
+                  f"{rep['_reference_provenance_error']}\n    target space : UNKNOWN")
+        else:
+            for line in provenance_lines(rep.get("_reference_provenance"),
+                                         label="reference build"):
+                print(line)
+    print()
+
     for name, r in artifacts.items():
         status = r.get("status")
-        if status in ("missing", "extra"):
-            print(f"  {status:>9}  {name}")
+        if status in ("missing", "extra", "not_built", "incomplete"):
+            print(f"  {status.replace('_', ' '):>9}  {name}")
             continue
         if "n_cols_over_threshold" in r:
             verdict = "PASS" if r["pass"] else "FAIL"
@@ -414,29 +526,101 @@ def _print_drift(processed_dir, suffix, reference=None) -> int:
         print(f"\n  reference statistics provenance: {rep['_column_stats_source']}")
     if rep.get("_note"):
         print(f"\n  NOTE: {rep['_note']}")
+
+    # What the verdict below does and does not cover.
+    judged = rep.get("_views_judged") or []
+    skipped = rep.get("_views_not_built") or []
+    incomplete = rep.get("_views_incomplete") or []
+    if incomplete:
+        # Requested by a build call that did not finish (per the provenance
+        # record). Not "not built": its files are partial or stale, so it is a
+        # failure of the build, not a view the verdict may leave out.
+        print(f"\n  INCOMPLETE: the {' and '.join(incomplete)} view was requested by a "
+              f"build call that did not finish.\n  Its files (if any) are partial or "
+              f"stale and were NOT compared; this FAILS the build.\n  Rebuild it with "
+              f"`proforma20q build --which {','.join(incomplete)}`.")
+    if skipped:
+        print(f"\n  SKIPPED: the {' and '.join(skipped)} view was not built in this "
+              f"directory, so it was NOT checked.\n  The verdict below covers only "
+              f"what exists: the {' and '.join(judged) or 'statistics file'}"
+              f"{' view' if judged else ''}.")
+
     if rep.get("_not_verified"):
         # Nothing was compared. Say so in those words and exit non-zero: the
         # published promise is "verified by published checksums", and a
         # reference that could not be reached means UNVERIFIED, not "fine".
         print("\n  VERDICT: NOT VERIFIED")
-        print("  The canonical per-column statistics could not be fetched, or do\n"
-              "  not apply to this build, so no drift comparison was performed.\n"
-              "  This is NOT a pass -- your build has not been checked against the\n"
-              "  published reference.\n")
+        if rep.get("_not_verified_kind") == "network":
+            # The network, not the build and not the repository. Said first and
+            # in those words, because the exit code is shared with every other
+            # NOT VERIFIED and the difference decides what the user does next.
+            print(f"  Reason: could not reach Hugging Face "
+                  f"({rep.get('_hub_host') or 'huggingface.co'}) -- a network "
+                  f"problem.\n"
+                  "  The canonical per-column statistics were not fetched, so no "
+                  "drift comparison was performed.\n"
+                  "  This is NOT a pass, and it is NOT a drift failure either -- "
+                  "your build has not been checked\n  against the published "
+                  "reference at all. Re-run when the Hub is reachable.\n")
+        else:
+            print("  The canonical per-column statistics could not be fetched, or do\n"
+                  "  not apply to this build, so no drift comparison was performed.\n"
+                  "  This is NOT a pass -- your build has not been checked against the\n"
+                  "  published reference.\n")
         for line in rep["_not_verified"].splitlines():
             print(f"  {line}")
-        print("\n  Or compare against a build you already trust:\n"
-              "    proforma20q report-drift --reference <dir>")
+        print("\n  `proforma20q report-drift --reference <dir>` compares against a "
+              "build you already hold and\n  needs no network -- but its verdict is "
+              "relative to that build. It is not verification\n  against the "
+              "published canonical statistics, and does not replace this check.")
         return 3
     if rep.get("_pass") is None:
-        print("  VERDICT: indeterminate (no comparable statistic published)")
-        return 0
+        # Nothing comparable: the reason is the NOTE above. Not a pass, and not
+        # exit 0 -- a run that compared nothing must not look like one that did.
+        print("\n  VERDICT: NOT COMPARED (no drift comparison was possible -- see "
+              "the NOTE above)\n  This is not a pass.")
+        return 2
     th = rep["_thresholds"]
     print(f"\n  thresholds: rows <= {th['max_row_delta_frac']:.1%}, "
           f"per-column |delta mean| <= {th['max_abs_mean_delta']}, "
           f"|delta sd| <= {th['max_abs_sd_delta']}, "
           f"|delta coverage| <= {th['max_abs_coverage_delta']}")
-    print(f"  VERDICT: {'PASS' if rep['_pass'] else 'FAIL'}")
+    verdict = "PASS" if rep["_pass"] else "FAIL"
+    scope = f" ({' and '.join(judged)} view only)" if skipped and judged else ""
+    if incomplete:
+        scope += f" -- {' and '.join(incomplete)} view INCOMPLETE"
+    # The tabular view's target space -- the view the verdict judges -- not
+    # whatever the last build call (perhaps a tuple-only one) asked for.
+    space = target_space(rep.get("_provenance"))
+    if provenance_is_mixed(rep.get("_provenance")):
+        print("  NOTE: this directory is MIXED -- its parts were built against "
+              "different regularization statistics\n  (see the provenance lines "
+              "above). The target space below is the tabular view's.")
+    if reference:
+        # A PASS here must not be readable as canonical verification.
+        print(f"  VERDICT: {verdict}{scope} -- relative to a local reference, not "
+              f"the published canonical statistics")
+        ref_space = target_space(rep.get("_reference_provenance"))
+        print("  This compares two builds on this machine. It does not check "
+              "either against the published benchmark.")
+        if space != "canonical" or ref_space != "canonical":
+            print(f"  Recorded target spaces: this build {space.upper()}, reference "
+                  f"{ref_space.upper()}"
+                  + (" -- they DIFFER." if space != ref_space else ".")
+                  + " Only CANONICAL is the published target space.")
+    else:
+        print(f"  VERDICT: {verdict}{scope}")
+        if space != "canonical":
+            # Drift statistics measure how far the distributions moved, not
+            # which target space they are in: a re-estimated build can pass.
+            # The verdict stands; what it means is spelled out.
+            print(("  NOTE: this build has no usable provenance record, so its "
+                   "target space is UNKNOWN.\n" if space == "unknown" else
+                   f"  NOTE: this build's recorded target space is {space.upper()}, "
+                   f"not the published canonical one.\n") +
+                  "  The verdict measures distribution drift only; it does not "
+                  "establish that scores from this build are\n  comparable to "
+                  "published numbers. Build with `--reg-stats canonical` for that.")
     return 0 if rep["_pass"] else 1
 
 

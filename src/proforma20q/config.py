@@ -52,7 +52,18 @@ def ensure_canonical_reg_stats(tag: str = CANONICAL_TAG) -> Path:
 
     Prefers a local copy (the override above, tag-specific first, then the
     canonical tag) and otherwise fetches the published file from the gated
-    ``forma-lab-mccombs/forma`` repository and verifies its md5.
+    ``forma-lab-mccombs/forma`` repository. **Either way the file is md5-checked
+    against** :data:`REG_STATS_MD5` before it is returned: what this function
+    hands back is the published statistics, byte for byte, or nothing.
+
+    A local file that does not hash to the pin is refused
+    (:class:`proforma20q.gated.LocalArtifactMismatchError`) rather than used.
+    It may be a perfectly good statistics file -- another build's, or a re-saved
+    copy with identical values -- but it is not the published one, and returning
+    it from a function named *canonical* is how a build ends up announced as
+    "pinned to the published canonical statistics" in a target space nobody
+    published. To build against such a file on purpose, pass it explicitly
+    (``--reg-stats <path>``); the build then records it as a custom space.
 
     Passing the result (or ``--reg-stats canonical``) to the build pins the
     target / eval normalization to the published camera-ready space, so the scored
@@ -62,13 +73,66 @@ def ensure_canonical_reg_stats(tag: str = CANONICAL_TAG) -> Path:
     re-estimated target space shares ~0% of its target cells with the published
     one.
     """
+    from .gated import (FORMA_MODEL_REPO, LocalArtifactMismatchError, fetch_verified,
+                        md5sum)
     for candidate_tag in dict.fromkeys((tag, CANONICAL_TAG)):
         local = canonical_reg_stats_path(candidate_tag)
         if local.exists():
+            got = md5sum(local)
+            if got != REG_STATS_MD5:
+                # Refused outright, never skipped over: a file at the override
+                # path that is not the published one is a mistake to report,
+                # not something to work around silently.
+                if candidate_tag != CANONICAL_TAG:
+                    fallback = canonical_reg_stats_path(CANONICAL_TAG)
+                    instead = (f"the canonical-tag copy {fallback} (if it matches the "
+                               f"pin)" if fallback.exists() else
+                               "the published file, fetched and md5-verified")
+                    which = (
+                        f"This is the TAG-SPECIFIC override for --tag {tag!r}. It is "
+                        f"looked up first, before the\ncanonical-tag copy and the "
+                        f"published download, and because it does not match the\n"
+                        f"published pin the build stops here instead of falling "
+                        f"through to either.\n"
+                        f"\n"
+                        f"  - To use the published statistics: remove or rename that "
+                        f"file; the build then uses\n    {instead}.\n")
+                else:
+                    which = (
+                        "\n"
+                        "  - To use the published statistics: remove or rename that "
+                        "file; they are then fetched and md5-verified.\n")
+                raise LocalArtifactMismatchError(
+                    f"The local regularization-statistics file\n"
+                    f"  {local}\n"
+                    f"was found, and is NOT the published canonical statistics: its "
+                    f"md5 is {got}, "
+                    f"the published pin is {REG_STATS_MD5}.\n"
+                    f"Refusing to use it as `canonical` -- a build against it would "
+                    f"be labelled as the published target space\nwithout being in it. "
+                    f"(The check is on the file's bytes, so a re-saved copy with "
+                    f"identical values fails it too.)\n"
+                    f"{which}"
+                    f"  - To build against that file on purpose: pass it as "
+                    f"`--reg-stats <path>`. The build records it as a custom\n"
+                    f"    target space, and its scores are not comparable to any "
+                    f"published number.")
             return local
-    from .gated import FORMA_MODEL_REPO, fetch_verified
     return fetch_verified(FORMA_MODEL_REPO, REG_STATS_REMOTE, REG_STATS_MD5,
                           repo_type="model")
+
+
+def reg_stats_file_is_canonical(path) -> tuple[bool, str]:
+    """``(matches, md5)``: whether ``path`` hashes to the published pin.
+
+    The single definition of "these are the published canonical statistics"
+    for a file on disk -- byte identity with :data:`REG_STATS_MD5`. The build's
+    provenance record and the CLI both ask this rather than trusting a flag or
+    a file name.
+    """
+    from .gated import md5sum
+    got = md5sum(path)
+    return got == REG_STATS_MD5, got
 
 
 def canonical_id_map_path(name: str, tag: str = CANONICAL_TAG) -> Path:
