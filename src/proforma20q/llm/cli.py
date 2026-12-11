@@ -89,7 +89,7 @@ def cmd_prompts(args) -> int:
 
 def _provider(args):
     from .providers import make_provider
-    from .providers import looks_like_credential
+    from .providers import looks_like_credential, plausible_header_name
     kw = dict(effort=args.effort, max_tokens=args.max_tokens, base_url=args.base_url,
               extra_headers=args.header or [], poll_secs=args.poll_secs,
               header_env=getattr(args, "header_env", None) or [],
@@ -98,7 +98,8 @@ def _provider(args):
         if ":" not in h:                    # malformed: rejected below, and never echoed
             continue
         name = h.split(":", 1)[0].strip()
-        if looks_like_credential(name):     # the name only: never echo the value
+        if looks_like_credential(name) and plausible_header_name(name):
+            # the name only, and only when it is plainly a header name: never the value
             print(f"  NOTE: --header {name} puts a credential on the command line, where any "
                   f"process listing on this machine shows it.\n        Prefer: "
                   f"--header-env \"{name}=NAME_OF_AN_ENVIRONMENT_VARIABLE\"", file=sys.stderr)

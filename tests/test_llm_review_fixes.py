@@ -190,6 +190,7 @@ def test_batch_create_and_final_status_bodies_are_archived(build):
              ("batch_submit", "batch_status")]
     assert [r["kind"] for r in extra] == ["batch_submit", "batch_status"]
     assert extra[0]["raw"]["id"] == "msgbatch_1" and extra[0]["outcome"] == "batch_create"
+    assert extra[0]["batch_id"] == "msgbatch_1"                        # filled once known
     assert extra[1]["raw"]["processing_status"] == "ended" and extra[1]["batch_id"] == "msgbatch_1"
 
 
@@ -603,3 +604,367 @@ def test_processed_counts_from_each_status_shape():
     assert f({"status": "completed", "request_counts": {"total": 9, "completed": 7, "failed": 2}}) == 9
     assert f({"status": None, "request_counts": {"total": 9, "completed": 4, "failed": 0}}) == 4
     assert f({"status": "completed"}) is None and f({"request_counts": {}}) is None
+    # a gateway filling the counts with zeros: unknown, not "none processed"
+    assert f({"status": "completed", "request_counts": {"total": 0, "completed": 0, "failed": 0}}) is None
+    assert f({"processing_status": "ended", "request_counts": {"succeeded": 0, "errored": 0}}) is None
+
+
+# ---------------------------------------------------------------------------
+# re-check: every submitted request must be accounted for by its own line
+# ---------------------------------------------------------------------------
+class OpenAIExpiredWire:
+    """The reviewer's case: an OpenAI batch `expired` with request_counts
+    {total N, completed N-23, failed 0}; the 23 unfinished requests are in the
+    error file as `batch_expired`; ``drop`` completed lines are missing from the
+    output file."""
+
+    def __init__(self, n_expired=23, drop=5, counts=None):
+        self.n_expired, self.drop, self.counts = n_expired, drop, counts
+        self.submits: list[list[str]] = []
+        self.downloads = 0
+        self.provider = PV.OpenAIProvider(model=GPT, api_key="sk-test-key-0001", poll_secs=0,
+                                          http_client=_client(self.handle))
+        self.provider._sleep = lambda s: None
+
+    def handle(self, req):
+        path = req.url.path
+        if req.method == "POST" and path == "/v1/files":
+            body = req.content.decode("utf-8", "replace")
+            self.submits.append([json.loads(x)["custom_id"] for x in body.splitlines()
+                                 if x.startswith('{"custom_id"')])
+            return httpx.Response(200, json={"id": f"file-in-{len(self.submits)}"})
+        if req.method == "POST" and path == "/v1/batches":
+            return httpx.Response(200, json={"id": f"batch_{len(self.submits)}"})
+        if req.method == "GET" and path.startswith("/v1/batches/"):
+            k = int(path.rsplit("_", 1)[1])
+            ids = self.submits[k - 1]
+            done = len(ids) - (self.n_expired if k == 1 else 0)
+            counts = (self.counts if self.counts is not None and k == 1
+                      else {"total": len(ids), "completed": done, "failed": 0})
+            return httpx.Response(200, json={
+                "id": f"batch_{k}", "status": "expired" if k == 1 else "completed",
+                "endpoint": "/v1/chat/completions", "request_counts": counts,
+                "output_file_id": f"out-{k}", "error_file_id": f"err-{k}"})
+        if req.method == "GET" and path.startswith("/v1/files/"):
+            self.downloads += 1
+            kind, k = path.split("/")[3].split("-")
+            ids = self.submits[int(k) - 1]
+            expired = self.n_expired if k == "1" else 0
+            done = ids[:len(ids) - expired]
+            if kind == "out":
+                lines = [{"custom_id": cid, "error": None,
+                          "response": {"status_code": 200, "body": chat_body()}}
+                         for cid in (done[self.drop:] if k == "1" else done)]
+            else:
+                lines = [{"custom_id": cid, "response": None, "error": {
+                    "code": "batch_expired", "message": "expired before it was processed"}}
+                         for cid in ids[len(ids) - expired:]]
+            return httpx.Response(200, content="".join(json.dumps(x) + "\n" for x in lines).encode())
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+
+@pytest.mark.parametrize("counts", [None, {"total": 0, "completed": 0, "failed": 0}],
+                         ids=["counts", "all-zero-counts"])
+def test_an_expired_batch_missing_completed_lines_is_blocked_not_resubmitted(build, counts):
+    wire = OpenAIExpiredWire(counts=counts)
+    n = _n_origins(build)
+    run_dir = _run_dir(build, GPT)
+    with pytest.raises(SystemExit, match="INCOMPLETE") as ei:
+        R.run(_cfg(build, mode="batch"), wire.provider)
+    assert f"for only {n - 5:,} of its {n:,} request(s)" in str(ei.value)
+    b = _batch_entry(run_dir)
+    assert not b["collected"] and b["n_processed_reported"] == (n - 23 if counts is None else None)
+    assert len(_resp(run_dir)) == n - 5 and len(R.successful(_resp(run_dir))) == n - 23 - 5
+    with pytest.raises(SystemExit, match="still incomplete"):          # one re-download, then stop
+        R.run(_cfg(build, mode="batch"), wire.provider)
+    with pytest.raises(SystemExit, match="still incomplete"):
+        R.run(_cfg(build, mode="batch"), wire.provider)
+    with pytest.raises(SystemExit, match="uncollected batch"):
+        R.run(_cfg(build, mode="sync"), wire.provider)
+    assert len(wire.submits) == 1 and wire.downloads == 4              # 2 files x 2 downloads
+    # only the explicit flag releases them: then the 23 expired AND the 5 missing go again
+    R.run(_cfg(build, mode="batch", resubmit_failed_batch=("batch_1",)), wire.provider)
+    R.run(_cfg(build, mode="batch"), wire.provider)
+    assert len(wire.submits) == 2 and len(wire.submits[1]) == 28
+
+
+def test_without_the_missing_lines_the_expired_batch_collects_and_resends_only_the_expired(build):
+    wire = OpenAIExpiredWire(drop=0)
+    n = _n_origins(build)
+    s = R.run(_cfg(build, mode="batch"), wire.provider)
+    assert s["answered"] == n - 23 and _batch_entry(_run_dir(build, GPT))["collected"]
+    R.run(_cfg(build, mode="batch"), wire.provider)
+    assert len(wire.submits) == 2 and wire.submits[1] == wire.submits[0][n - 23:]
+
+
+def test_an_empty_download_with_a_zero_processed_status_is_blocked(build):
+    """The zero-result clause: the status reports zero processed (all-zero
+    counts) and the download is empty -- not collected, nothing resubmitted."""
+    zero = {"succeeded": 0, "errored": 0, "canceled": 0, "expired": 0}
+    wire = PartialWire(keep=(0,), counts=lambda n: dict(zero))
+    run_dir = _run_dir(build, CLAUDE)
+    for _ in range(2):
+        with pytest.raises(SystemExit, match="holds no result at all"):
+            R.run(_cfg(build, mode="batch"), wire.provider)
+        b = _batch_entry(run_dir)
+        assert not b["collected"] and b["collect_blocked"]["n_results"] == 0
+    assert len(wire.submits) == 1 and _resp(run_dir) == []
+
+
+# ---------------------------------------------------------------------------
+# re-check: the archived event stream is scrubbed; streams must end properly
+# ---------------------------------------------------------------------------
+def _sse_text(events):
+    return "".join(f"event: {e['type']}\ndata: {json.dumps(e)}\n\n" for e in events)
+
+
+def _sse_events(text="Q1: a=1", stop=True, delta_stop=True):
+    ev = [{"type": "message_start", "message": {"id": "m", "role": "assistant", "content": [],
+                                                "usage": {"input_tokens": 7, "output_tokens": 1}}},
+          {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+          {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}},
+          {"type": "content_block_stop", "index": 0}]
+    if delta_stop:
+        ev.append({"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                   "usage": {"output_tokens": 9}})
+    if stop:
+        ev.append({"type": "message_stop"})
+    return ev
+
+
+SECRET = "pk-STREAM-ECHO-SECRET-4242"
+
+
+def _stream_provider(bodies, calls):
+    def handler(req):
+        calls.append(req)
+        out = bodies[min(len(calls), len(bodies)) - 1]
+        if isinstance(out, httpx.Response):
+            return out
+        return httpx.Response(200, content=out, headers={"content-type": "text/event-stream"})
+    p = PV.AnthropicProvider(model=CLAUDE, base_url="https://gw.example",
+                             extra_headers={"x-portkey-api-key": SECRET}, http_client=_client(handler))
+    p._sleep = lambda s: None
+    return p
+
+
+def test_the_archived_event_stream_is_scrubbed_and_otherwise_verbatim(build, tmp_path):
+    from proforma20q.llm import archive as A
+    clean = _sse_text(_sse_events())
+    leaky = _sse_text(_sse_events(text=f"Q1: a=1 echo {SECRET}"))
+    err = _sse_text([{"type": "error", "error": {"type": "auth", "message": f"bad key {SECRET}"}}])
+    calls: list = []
+    p = _stream_provider([leaky.encode(), err.encode(), clean.encode()], calls)
+    raw = A.RawArchive(tmp_path / R.RAW_RESPONSES, {"provider": "anthropic"}, scrub=p.scrub)
+    p.raw_sink = raw.write
+    p.complete("S", "U", "a")
+    with pytest.raises(PV.ProviderError):
+        p.complete("S", "U", "b")
+    p.complete("S", "U", "c")
+    recs = R.read_archive(tmp_path / R.RAW_RESPONSES)
+    assert len(recs) == 3
+    for rec in recs[:2]:
+        lines = A.unpack_lines(rec["sse_gzip_b64"])
+        assert SECRET not in "\n".join(lines) and PV.REDACTED in "\n".join(lines)
+    assert SECRET.encode() not in (tmp_path / R.RAW_RESPONSES).read_bytes()
+    assert "\n".join(A.unpack_lines(recs[2]["sse_gzip_b64"])) + "\n" == clean   # byte for byte
+
+
+@pytest.mark.parametrize("events", [_sse_events(stop=False, delta_stop=False)[:3],
+                                    _sse_events(stop=False, delta_stop=False)],
+                         ids=["mid-block", "no-message_delta"])
+def test_a_stream_that_ends_without_message_stop_is_a_failed_call(build, capsys, events):
+    calls: list = []
+    p = _stream_provider([_sse_text(events).encode(), _sse_text(_sse_events()).encode()], calls)
+    s = R.run(_cfg(build, mode="sync", limit=1), p)
+    run_dir = _run_dir(build, CLAUDE)
+    (rec,) = _resp(run_dir)
+    assert s["answered"] == 0 and s["sync_stream_incomplete"] == 1 and len(calls) == 1
+    assert "incomplete stream" in rec["error"] and rec["raw_id"] and not R.answered(rec)
+    raw = [r for r in _raw_all(run_dir) if r["raw_id"] == rec["raw_id"]][0]
+    assert raw["outcome"] == "failed" and raw["sse_gzip_b64"]
+    assert "ended without message_stop" in capsys.readouterr().out
+    s = R.run(_cfg(build, mode="sync", limit=1), p)                    # sent again by the next run
+    assert len(calls) == 2 and s["answered"] == 1
+    # a final message_delta with a stop_reason (no message_stop) is complete
+    msg = PV.accumulate_sse(_sse_text(_sse_events(stop=False)).splitlines())
+    assert not msg.get("_incomplete_stream")
+
+
+def _breaking(after_content: bool):
+    head = _sse_events()[:3] if after_content else _sse_events()[:1]
+
+    def gen():
+        yield _sse_text(head).encode()
+        raise httpx.ReadError("connection reset")
+    return gen
+
+
+def test_a_stream_that_breaks_after_output_began_is_not_retried_in_the_run(build, capsys):
+    calls: list = []
+    responses = []
+
+    def handler(req):
+        calls.append(req)
+        return responses.pop(0)
+    p = PV.AnthropicProvider(model=CLAUDE, api_key="sk-test-key-0001", http_client=_client(handler))
+    p._sleep = lambda s: None
+    responses.append(httpx.Response(200, content=_breaking(True)(),
+                                    headers={"content-type": "text/event-stream"}))
+    s = R.run(_cfg(build, mode="sync", limit=1), p)
+    run_dir = _run_dir(build, CLAUDE)
+    assert len(calls) == 1 and s["sync_stream_interrupted"] == 1 and s["answered"] == 0
+    (rec,) = _resp(run_dir)
+    assert PV.STREAM_INTERRUPTED in rec["error"] and rec["raw_id"]
+    assert "NOT retried in this run" in capsys.readouterr().out
+    # before any output: retried at once, in the same call
+    responses += [httpx.Response(200, content=_breaking(False)(),
+                                 headers={"content-type": "text/event-stream"}),
+                  httpx.Response(200, content=_sse_text(_sse_events()).encode(),
+                                 headers={"content-type": "text/event-stream"})]
+    s = R.run(_cfg(build, mode="sync", limit=1), p)
+    assert len(calls) == 3 and s["answered"] == 1 and s["sync_stream_interrupted"] == 0
+
+
+# ---------------------------------------------------------------------------
+# re-check: --header-env never echoes a swapped credential
+# ---------------------------------------------------------------------------
+def test_plausible_header_names():
+    for ok in ("x-portkey-api-key", "Authorization", "x-api-key", "X-Trace-Label", "anthropic-beta"):
+        assert PV.plausible_header_name(ok), ok
+    for bad in ("SentinelKey_9f8e7d6c5b4a3210_ZYXW", "AbCdEf0123456789GhIjKlMnOp", "sk-" + "a" * 45,
+                "x portkey", "x:y", "12345", "", "pk.live.key"):
+        assert not PV.plausible_header_name(bad), bad
+
+
+@pytest.mark.parametrize("key", ["AbCdEf0123456789GhIjKlMnOp", "SentinelKey_9f8e7d6c5b4a3210_ZYXW"])
+def test_swapped_header_env_never_echoes_the_key(build, monkeypatch, capsys, key):
+    from proforma20q.cli import main
+    pdir, _tup, _s, sp, tmp = build
+    monkeypatch.setenv("PORTKEY_API_KEY", ENV["PORTKEY_API_KEY"])
+    for model in (GPT, CLAUDE):
+        for form in (f"{key}=x-portkey-api-key", f"{key}=PORTKEY_API_KEY"):
+            rc = main(["llm", "run", "--model", model, "--sample", str(sp), "--processed",
+                       str(pdir), "--tag", TAG, "--out", str(tmp / "runs"), "--dry-run",
+                       "--header-env", form])
+            io = capsys.readouterr()
+            assert rc == 2 and key not in io.out + io.err and "argument 1" in io.err
+    for f in (tmp / "runs").rglob("*") if (tmp / "runs").exists() else []:
+        assert not f.is_file() or key.encode() not in f.read_bytes()
+    # the --header credential NOTE never echoes an implausible name either (the
+    # literal header itself is the user's to send, so only the output is checked)
+    for model in (GPT, CLAUDE):
+        main(["llm", "run", "--model", model, "--sample", str(sp), "--processed", str(pdir),
+              "--tag", TAG, "--out", str(tmp / "runs2"), "--dry-run", "--header", f"{key}key: v"])
+        io = capsys.readouterr()
+        assert key not in io.out + io.err
+
+
+# ---------------------------------------------------------------------------
+# re-check: --adopt-batch is verified before it is recorded
+# ---------------------------------------------------------------------------
+def _stale_run(build):
+    wire = FlakyCreate(httpx.ReadTimeout("read timed out"))
+    with pytest.raises(PV.ProviderError):
+        R.run(_cfg(build, mode="batch"), wire.provider)
+    return wire, _run_dir(build, CLAUDE)
+
+
+def test_adopt_batch_refuses_an_unknown_or_mismatched_id(build, capsys):
+    wire, run_dir = _stale_run(build)
+    real = wire.handle
+    other = {"msgbatch_9": 3}                                  # exists, but holds 3 requests
+
+    def handle(req):
+        bid = req.url.path.rsplit("/", 1)[1]
+        if req.method == "GET" and bid == "msgbatch_404":
+            return httpx.Response(404, json={"error": {"message": "not found"}})
+        if req.method == "GET" and bid in other:
+            return httpx.Response(200, json={"id": bid, "processing_status": "ended",
+                                             "request_counts": {"succeeded": other[bid]}})
+        return real(req)
+    wire.provider.http_client = _client(handle)
+    before = (run_dir / R.BATCH_SIDECAR).read_text()
+    with pytest.raises(SystemExit, match="did not return that batch"):
+        R.run(_cfg(build, mode="batch", adopt_batch="msgbatch_404"), wire.provider)
+    with pytest.raises(SystemExit, match="does not match") as ei:
+        R.run(_cfg(build, mode="batch", adopt_batch="msgbatch_9"), wire.provider)
+    assert "the batch has 3" in str(ei.value)
+    assert (run_dir / R.BATCH_SIDECAR).read_text() == before             # unchanged
+    s = R.run(_cfg(build, mode="batch", adopt_batch="msgbatch_1"), wire.provider)
+    assert s["answered"] == _n_origins(build)
+    assert "compared requests: the batch has" in capsys.readouterr().out
+    assert wire.creates == 1
+
+
+def test_an_adopted_id_that_turns_out_unknown_can_be_corrected(build, monkeypatch):
+    wire, run_dir = _stale_run(build)
+    n = _n_origins(build)
+    real = wire.handle
+
+    def handle(req):
+        if req.method == "GET" and req.url.path.endswith("/msgbatch_5"):
+            return httpx.Response(404, json={"error": {"message": "not found"}})
+        return real(req)
+    wire.provider.http_client = _client(handle)
+    # the adoption check passed (e.g. another route answered), the poll then 404s
+    monkeypatch.setattr(PV.AnthropicProvider, "fetch_batch_status", lambda self, bid: {
+        "id": bid, "processing_status": "ended", "request_counts": {"succeeded": n}})
+    with pytest.raises(SystemExit, match="not known to the provider") as ei:
+        R.run(_cfg(build, mode="batch", adopt_batch="msgbatch_5"), wire.provider)
+    assert "Nothing was resubmitted" in str(ei.value) and "Nothing was billed" not in str(ei.value)
+    assert _batch_entry(run_dir)["adopted_not_found"]
+    with pytest.raises(SystemExit, match="already recorded"):           # not the same wrong id
+        R.run(_cfg(build, mode="batch", adopt_batch="msgbatch_5"), wire.provider)
+    s = R.run(_cfg(build, mode="batch", adopt_batch="msgbatch_1"), wire.provider)
+    b = _batch_entry(run_dir)
+    assert s["answered"] == n and b["batch_id"] == "msgbatch_1"
+    assert b["previous_adopted_ids"] == ["msgbatch_5"] and wire.creates == 1
+
+
+def test_an_adopted_id_that_turns_out_unknown_can_be_cleared(build, monkeypatch):
+    wire, run_dir = _stale_run(build)
+    n = _n_origins(build)
+    real = wire.handle
+    wire.provider.http_client = _client(lambda req: httpx.Response(404, json={})
+                                        if req.url.path.endswith("/msgbatch_5") else real(req))
+    monkeypatch.setattr(PV.AnthropicProvider, "fetch_batch_status", lambda self, bid: {
+        "id": bid, "processing_status": "ended", "request_counts": {"succeeded": n}})
+    with pytest.raises(SystemExit, match="not known"):
+        R.run(_cfg(build, mode="batch", adopt_batch="msgbatch_5"), wire.provider)
+    s = R.run(_cfg(build, mode="batch", clear_unsubmitted_batch=True), wire.provider)
+    assert s["answered"] == n and wire.creates == 2
+
+
+def test_adopt_refuses_an_id_already_in_batch_json(build):
+    wire = AnthropicBatchWire()
+    R.run(_cfg(build, mode="batch", limit=3), wire.provider)            # msgbatch_1, collected
+    flaky = FlakyCreate(httpx.ReadTimeout("t"))
+    flaky.submits = wire.submits
+    with pytest.raises(PV.ProviderError):
+        R.run(_cfg(build, mode="batch", limit=3), flaky.provider)
+    with pytest.raises(SystemExit, match="already recorded"):
+        R.run(_cfg(build, mode="batch", adopt_batch="msgbatch_1"), flaky.provider)
+
+
+# ---------------------------------------------------------------------------
+# re-check: custom rates for OpenAI cache writes; the resume line
+# ---------------------------------------------------------------------------
+def test_custom_openai_rates_price_cache_writes_at_input_unless_given(tmp_path):
+    usage = [{"usage": {"input_tokens": 0, "output_tokens": 0, "cache_creation_input_tokens": 1_000_000}}]
+    f = tmp_path / "rates.yaml"
+    f.write_text("models:\n  gpt-new-1: {input: 3.0, output: 9.0}\n  claude-new-1: {input: 3.0, output: 9.0}\n"
+                 "  gpt-new-2: {input: 3.0, output: 9.0, cache_write: 0.5}\n")
+    assert summarize_cost(usage, "gpt-new-1", batch=False, rates_path=f)["cost_usd"] == pytest.approx(3.0)
+    assert summarize_cost(usage, "claude-new-1", batch=False, rates_path=f)["cost_usd"] == pytest.approx(3.75)
+    assert summarize_cost(usage, "gpt-new-2", batch=False, rates_path=f)["cost_usd"] == pytest.approx(0.5)
+
+
+def test_a_rerun_with_pending_batches_does_not_say_to_send(build, capsys):
+    wire = AnthropicBatchWire()
+    R.run(_cfg(build, mode="batch", wait=False, max_batch_requests=30), wire.provider)
+    capsys.readouterr()
+    wire.provider.poll_batch = lambda bid, max_polls=None: {"id": bid, "processing_status": "in_progress"}
+    R.run(_cfg(build, mode="batch", wait=False), wire.provider)
+    out = capsys.readouterr().out
+    assert "to send" not in out and "pending in 2 uncollected batch(es)" in out

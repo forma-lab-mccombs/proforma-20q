@@ -157,7 +157,12 @@ class RawArchive:
         rec.update(extra)
         if sse is not None:
             rec["sse_n_lines"] = len(sse)
-            rec["sse_gzip_b64"] = pack_lines(sse)
+            # Scrubbed line by line BEFORE packing: once compressed, a secret
+            # echoed in the stream would be invisible to the record's scrub.
+            scrub = self._out._scrub
+            rec["sse_gzip_b64"] = pack_lines(
+                [scrub(x if isinstance(x, str) else bytes(x).decode("utf-8", "replace"))
+                 for x in sse])
         rec["raw"] = raw
         self._out.append(rec)
         return raw_id

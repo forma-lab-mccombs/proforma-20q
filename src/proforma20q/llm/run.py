@@ -88,6 +88,8 @@ from .prompt import (
 )
 from .providers import (
     NO_TEXT,
+    STREAM_INCOMPLETE,
+    STREAM_INTERRUPTED,
     UNPARSED,
     AnthropicProvider,
     Completion,
@@ -474,8 +476,15 @@ def _run_in_dir(cfg, provider, run_dir, meta, sample, fp, system_prompt, origins
     summary = {"run_dir": str(run_dir), "n_sample": len(sample), "n_prompted": len(origins),
                "skipped": skipped, "already_done": len(done), "n_todo": len(todo),
                "fingerprint": fp, "meta": meta}
-    print(f"  {len(origins):,} prompts; {len(done):,} already answered in {run_dir}; "
-          f"{len(todo):,} to send")
+    if cfg.mode == "batch" and pending and not cfg.dry_run:
+        # Nothing new is submitted while a batch is uncollected: these origins
+        # are awaited from those batches (or sent by a later run), not sent now.
+        print(f"  {len(origins):,} prompts; {len(done):,} already answered in {run_dir}; "
+              f"{len(todo):,} without an answer yet, pending in {len(pending)} uncollected "
+              "batch(es) -- nothing new is sent until they are collected")
+    else:
+        print(f"  {len(origins):,} prompts; {len(done):,} already answered in {run_dir}; "
+              f"{len(todo):,} to send")
 
     if cfg.dry_run:
         n_chars = sum(len(o.user_msg) for o in todo) + len(system_prompt) * len(todo)
@@ -594,14 +603,36 @@ def _run_sync(provider, system_prompt, todo, archive, concurrency) -> dict:
         archive.write(o, c)
         return c
 
+    streams = {STREAM_INTERRUPTED: 0, STREAM_INCOMPLETE: 0}
+
     def tally(i: int, c: Completion, verb: str) -> None:
         nonlocal n_err
         n_err += c.text is None
+        for k in streams:                   # sync streams recorded as failed calls
+            streams[k] += bool(c.error and k in c.error)
         if c.unparsed:
             _note_unparsed(c, unparsed)
         if i % 25 == 0 or i == len(todo):
             print(f"    {i:,}/{len(todo):,} {verb} ({n_err} error(s))")
 
+    try:
+        _sync_loop(todo, one, tally, concurrency)
+    finally:
+        if streams[STREAM_INTERRUPTED]:
+            print(f"  NOTE: {streams[STREAM_INTERRUPTED]:,} call(s) broke off AFTER output had begun; "
+                  "they were NOT retried in this run (each may be billed for its partial output).\n"
+                  f"  The partial streams are in {RAW_RESPONSES}; the next run sends these origins "
+                  "again.")
+        if streams[STREAM_INCOMPLETE]:
+            print(f"  NOTE: {streams[STREAM_INCOMPLETE]:,} reply stream(s) ended without message_stop "
+                  "(an incomplete stream): kept verbatim in\n"
+                  f"  {RAW_RESPONSES}, recorded as failed calls, and sent again by the next run.")
+    return {"sync_errors": n_err, "sync_unparsed": len(unparsed),
+            "sync_stream_interrupted": streams[STREAM_INTERRUPTED],
+            "sync_stream_incomplete": streams[STREAM_INCOMPLETE]}
+
+
+def _sync_loop(todo, one, tally, concurrency) -> None:
     if concurrency <= 1:
         for i, o in enumerate(todo, 1):
             tally(i, one(o), "sent")
@@ -615,7 +646,6 @@ def _run_sync(provider, system_prompt, todo, archive, concurrency) -> dict:
                 for f in futs:              # send nothing more; in-flight replies
                     f.cancel()              # are archived by their own thread
                 raise
-    return {"sync_errors": n_err, "sync_unparsed": len(unparsed)}
 
 
 def _iter_lines(path: Path):
@@ -705,9 +735,9 @@ def _blocked_message(run_dir: Path, blocked: list[dict]) -> str:
                     if inc["n_processed_reported"] is not None
                     else "its status reports no counts")
             lines.append(
-                f"    batch {b['batch_id']}: {seen}, but the saved output holds results for only "
-                f"{b['n_results']:,} of its {b['n_requests']:,} request(s) ("
-                + ", ".join(b["files"]) + "): the download is INCOMPLETE.\n"
+                f"    batch {b['batch_id']}: the saved output ("
+                + ", ".join(b["files"]) + f") holds a result line for only {b['n_results']:,} of "
+                f"its {b['n_requests']:,} request(s) ({seen}): the download is INCOMPLETE.\n"
                 "      The results that arrived were recorded; the missing origins are NOT "
                 "resubmitted (they may have been answered and billed).\n"
                 + ("      The next run downloads the results again, to a new file (the saved one "
@@ -772,8 +802,11 @@ def _now() -> str:
 def _resolve_stale(sc: dict, run_dir: Path, provider, cfg, scrub) -> None:
     """Stop on a submission that never got an id, unless the user said what
     it is: ``--adopt-batch <id>`` or ``--clear-unsubmitted-batch``."""
-    stale = [b for b in _uncollected(sc) if not b.get("batch_id")]
+    # A submission without an id -- or one adopted with an id the provider
+    # then did not know (HTTP 404), which may be adopted again or cleared.
+    stale = [b for b in _uncollected(sc) if not b.get("batch_id") or b.get("adopted_not_found")]
     known = {b.get("batch_id") for b in sc["batches"] if b.get("batch_id")}
+    known |= {x for b in sc["batches"] for x in b.get("previous_adopted_ids", [])}
     if cfg.adopt_batch and cfg.adopt_batch in known and not stale:
         print(f"  --adopt-batch {cfg.adopt_batch}: already recorded in {BATCH_SIDECAR}")
         return
@@ -785,8 +818,13 @@ def _resolve_stale(sc: dict, run_dir: Path, provider, cfg, scrub) -> None:
     if cfg.adopt_batch:
         if cfg.adopt_batch in known:
             raise SystemExit(f"ERROR: --adopt-batch {cfg.adopt_batch}: that id is already recorded "
-                             f"for another submission in {run_dir / BATCH_SIDECAR}.")
+                             f"in {run_dir / BATCH_SIDECAR} (for this or another submission); "
+                             "not adopted.")
         s = stale[0]
+        _verify_adoption(provider, s, cfg.adopt_batch, scrub)
+        if s.get("adopted_not_found"):
+            s.setdefault("previous_adopted_ids", []).append(s["batch_id"])
+            s.pop("adopted_not_found", None)
         s.update({"batch_id": cfg.adopt_batch, "adopted_at": _now(), "adopted_by": "--adopt-batch"})
         _save_sidecar(run_dir, sc, scrub)
         print(f"  --adopt-batch: the submission started {s.get('started_at')} is now batch "
@@ -801,6 +839,34 @@ def _resolve_stale(sc: dict, run_dir: Path, provider, cfg, scrub) -> None:
         stale = []
     if stale:
         raise SystemExit(_stale_message(run_dir, stale, provider))
+
+
+def _verify_adoption(provider, s: dict, bid: str, scrub) -> None:
+    """Read the batch's status once and refuse to adopt it unless it exists and
+    holds as many requests as the submission (and, where its status says, the
+    same endpoint / model). Prints what was compared."""
+    try:
+        st = provider.fetch_batch_status(bid)
+    except ProviderError as e:
+        raise SystemExit(scrub(f"ERROR: --adopt-batch {bid}: the provider did not return that "
+                               f"batch ({e}).\n  Not adopted; batch.json is unchanged. Check the id "
+                               "in the batch list.")) from None
+    total = provider.batch_total_count(st)
+    want = s.get("n_requests")
+    ok = total is not None and total == want
+    compared = [f"requests: the batch has {total if total is not None else 'an unknown number'}, "
+                f"the submission had {want}"]
+    for key, mine in (("endpoint", getattr(provider, "endpoint", None)),
+                      ("model", provider.model)):
+        theirs = st.get(key)
+        if theirs and mine:
+            compared.append(f"{key}: {theirs!r} vs {mine!r}")
+            ok = ok and theirs == mine
+    print(f"  --adopt-batch {bid}: compared " + "; ".join(compared))
+    if not ok:
+        raise SystemExit(f"ERROR: --adopt-batch {bid} does not match the submission recorded in "
+                         "batch.json (" + "; ".join(compared) + ").\n  Not adopted; batch.json is "
+                         "unchanged. Pass the id of the batch made by that submission.")
 
 
 def _submit(provider, system_prompt, chunk, sc, run_dir, scrub, part: str | None) -> dict:
@@ -883,7 +949,21 @@ def _run_batch(provider, system_prompt, todo, by_id, archive, raw_archive, run_d
         bid = b["batch_id"]
         files = _saved_outputs(run_dir, b)
         if files is None:
-            status = provider.poll_batch(bid, max_polls=max_polls)
+            try:
+                status = provider.poll_batch(bid, max_polls=max_polls)
+            except ProviderError as e:
+                if e.http_status != 404 or not b.get("adopted_by"):
+                    raise
+                # An adopted id the provider does not know: the adoption was
+                # wrong. Let it be corrected (or given up) explicitly.
+                b["adopted_not_found"], b["adopt_failed_at"] = True, _now()
+                _save_sidecar(run_dir, sc, scrub)
+                raise SystemExit(
+                    f"ERROR: batch {bid}, adopted with --adopt-batch, is not known to the provider "
+                    "(HTTP 404). Nothing was resubmitted.\n  Find the right id in "
+                    f"{provider.batch_list_hint()} and rerun with --adopt-batch <batch id>,\n"
+                    "  or, if the submission certainly made no batch, with "
+                    "--clear-unsubmitted-batch (its origins are then submitted again).") from None
             if not provider.batch_done(status):
                 st = status.get("processing_status") or status.get("status")
                 print(f"  batch {bid} still running (status {st!r}, "
@@ -957,17 +1037,15 @@ def _run_batch(provider, system_prompt, todo, by_id, archive, raw_archive, run_d
         out["batch_unknown_custom_id"] = out.get("batch_unknown_custom_id", 0) + len(res["unknown_id"])
         n_req = b.get("n_requests") or 0
         n_absent = n_req - res["n_results"] if n_req else None     # origins with no result line
-        # An incomplete download: the provider reports more requests processed
-        # than the saved output holds result lines for (or, when its status has
-        # no counts, origins have no line at all -- an errored / expired /
-        # canceled request has its own line, so it is not a gap). The missing
-        # origins may well have been answered and billed: never resubmit them
-        # on that evidence.
+        # An incomplete download: every submitted request must be accounted
+        # for by its OWN line (succeeded, errored, expired or canceled). An
+        # origin with no line at all -- or a status reporting more requests
+        # processed than the output holds lines for -- may well have been
+        # answered and billed: never resubmit it on that evidence. (An
+        # all-zero count is "unknown", see batch_processed_count.)
         processed = provider.batch_processed_count(b.get("final_status") or {})
-        if processed is not None:
-            incomplete = processed > res["n_results"]
-        else:
-            incomplete = bool(n_absent and n_absent > 0)
+        incomplete = bool(n_absent and n_absent > 0) or (
+            processed is not None and processed > res["n_results"])
         b["n_processed_reported"] = processed
         blocked = ((n_bad and (n_absent is None or n_absent > 0))
                    or (n_req and not res["n_results"]) or incomplete)

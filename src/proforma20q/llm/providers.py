@@ -178,6 +178,10 @@ def _submit_failure(message: str, maybe_created: bool, info: dict | None = None)
 # Prefix of ``Completion.error`` for a reply that arrived but could not be read.
 UNPARSED = "answered but unparsed"
 NO_TEXT = "succeeded but no text content"
+# Errors of sync streams that are recorded as failed calls (re-sent by the
+# next run, never within the same run).
+STREAM_INTERRUPTED = "stream interrupted after output began"
+STREAM_INCOMPLETE = "incomplete stream"
 REDACTED = "[REDACTED]"
 _CREDENTIAL_NAME = re.compile(r"key|token|secret|auth|passw|credential|cookie|signature", re.I)
 # Query parameters of a base URL whose NAME says they carry a credential. Only
@@ -381,10 +385,18 @@ def _parse_headers(extra_headers) -> dict:
 
 
 _ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
-_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
 HEADER_ENV_USAGE = ("--header-env expects 'Header-Name=ENV_VAR': the NAME of an environment "
                     "variable that holds the header's value, never the value itself")
 _NOT_ECHOED = "(what was typed is not repeated here: it may be a credential)"
+_PLAUSIBLE_HEADER = re.compile(r"(?=.*[A-Za-z])[A-Za-z0-9-]{1,40}\Z")
+
+
+def plausible_header_name(name: str) -> bool:
+    """A conservative test for "this is a header name, safe to print": letters,
+    digits and hyphens only, at least one letter, at most 40 characters, and
+    not a long hyphen-less token (which is what an API key looks like)."""
+    name = str(name or "")
+    return bool(_PLAUSIBLE_HEADER.match(name)) and ("-" in name or len(name) <= 24)
 
 
 def _parse_header_env(header_env) -> dict:
@@ -408,9 +420,11 @@ def _parse_header_env(header_env) -> dict:
                 raise ValueError(f"{where} has no '=' {_NOT_ECHOED}{hint}. {HEADER_ENV_USAGE}")
             name, var = h.split("=", 1)
         name, var = str(name).strip(), str(var).strip()
-        if not _HEADER_NAME.match(name):
-            raise ValueError(f"{where}: the part before '=' is not a header name {_NOT_ECHOED}. "
-                             f"{HEADER_ENV_USAGE}")
+        if not plausible_header_name(name):
+            # Not echoed either: with the sides swapped ('<key>=Header-Name')
+            # the credential is on the LEFT.
+            raise ValueError(f"{where}: the part before '=' is not a plausible header name "
+                             f"{_NOT_ECHOED}. {HEADER_ENV_USAGE}")
         if not _ENV_NAME.match(var):
             raise ValueError(f"{where} (header {name!r}): the part after '=' is not an environment "
                              f"variable name {_NOT_ECHOED}. {HEADER_ENV_USAGE}")
@@ -505,7 +519,33 @@ class Provider:
         keys = (anthropic if status.get("processing_status") is not None
                 or any(k in rc for k in anthropic) else ("completed", "failed"))
         vals = [rc[k] for k in keys if isinstance(rc.get(k), int) and not isinstance(rc.get(k), bool)]
-        return sum(vals) if vals else None
+        # All zero (a gateway that fills the counts with zeros) is "unknown", not "none".
+        return sum(vals) if vals and sum(vals) > 0 else None
+
+    @staticmethod
+    def batch_total_count(status: dict) -> int | None:
+        """How many requests a batch holds, from its status: OpenAI / Portkey
+        ``request_counts.total``; Anthropic, the sum of its counts (processing
+        included). None when the status does not say."""
+        rc = status.get("request_counts") if isinstance(status, dict) else None
+        if not isinstance(rc, dict):
+            return None
+        if isinstance(rc.get("total"), int) and rc["total"] > 0:
+            return rc["total"]
+        vals = [rc.get(k) for k in ("processing", "succeeded", "errored", "canceled", "expired")]
+        vals = [v for v in vals if isinstance(v, int) and not isinstance(v, bool)]
+        return sum(vals) if vals and sum(vals) > 0 else None
+
+    def fetch_batch_status(self, batch_id: str) -> dict:
+        """One status read of a batch (bounded retries; a 404 raises a
+        ProviderError with ``http_status`` 404)."""
+        j = _body_of(self._get(self._status_urls(batch_id), f"batch {batch_id} retrieve"))
+        if not isinstance(j, dict):
+            raise ProviderError(f"batch {batch_id} retrieve: the status is not a JSON object")
+        return j
+
+    def _status_urls(self, batch_id: str) -> list[str]:  # pragma: no cover - overridden
+        raise NotImplementedError
 
     # -- secrets ---------------------------------------------------------------
     def secrets(self) -> list[str]:
@@ -591,8 +631,13 @@ class Provider:
             raise _submit_failure(f"{what}: {type(e).__name__} after the request was sent: the "
                                   "provider may have accepted it", creates) from e
         body = _body_of(r)
+        # A batch create's record carries the batch id it returned (an upload's
+        # id is a file id, not a batch id: left out).
+        bid = (body.get("id") if creates and isinstance(body, dict)
+               and isinstance(body.get("id"), str) else None)
         raw_id = self._keep_raw(None, body, http_status=r.status_code, kind="batch_submit",
-                                outcome=what.replace(" ", "_"), url=redact_url(url))
+                                outcome=what.replace(" ", "_"), url=redact_url(url),
+                                **({"batch_id": bid} if bid else {}))
         if r.status_code != 200:
             e = self._http_error(what, r, raw_id)
             e.batch_maybe_created = creates and not definite_rejection(r.status_code)
@@ -1031,9 +1076,17 @@ class AnthropicProvider(Provider):
                             lines.append(line)
                     except httpx.HTTPError as e:
                         # The stream broke: keep the part that did arrive.
-                        self._keep_raw(custom_id, None, http_status=200, outcome="failed",
-                                       via="http-sse", attempt=attempt + 1, sse=lines,
-                                       error=f"stream interrupted: {type(e).__name__}: {e}")
+                        raw_id = self._keep_raw(custom_id, None, http_status=200, outcome="failed",
+                                                via="http-sse", attempt=attempt + 1, sse=lines,
+                                                error=f"stream interrupted: {type(e).__name__}: {e}")
+                        if _content_started(lines):
+                            # Output had begun, and is billed: do not pay for it
+                            # again inside this run. The call is recorded as
+                            # failed; the next run sends it again.
+                            err = ProviderError(f"{STREAM_INTERRUPTED} ({type(e).__name__}); "
+                                                "not retried in this run")
+                            err.raw_id, err.http_status = raw_id, 200
+                            raise err from e
                         raise
                 return self._finish_stream(custom_id, lines, attempt + 1)
             except httpx.HTTPError:
@@ -1052,6 +1105,11 @@ class AnthropicProvider(Provider):
             msg = accumulate_sse(lines)
         except Exception as e:  # noqa: BLE001 - archived below, then classified
             failure = e
+        if failure is None and msg.get("_incomplete_stream"):
+            # The stream ended without message_stop (or a final stop_reason):
+            # not a complete answer. Archived, recorded as a failed call.
+            failure = ProviderError(f"{STREAM_INCOMPLETE}: the event stream ended without "
+                                    "message_stop or a stop_reason")
         fields = {"error": f"{type(failure).__name__}: {failure}"} if failure else {}
         stream_error = isinstance(failure, ProviderError)      # an `error` event: no answer
         raw_id = self._keep_raw(custom_id, msg, http_status=200, via="http-sse", attempt=attempt,
@@ -1107,10 +1165,13 @@ class AnthropicProvider(Provider):
                     "reads the batch from the\n  gateway's own batch API (/v1/batches/{id}/output).")
         return ""
 
+    def _status_urls(self, batch_id: str) -> list[str]:
+        return [self._batch_url(r, batch_id) for r in self._batch_routes()]
+
     def poll_batch(self, batch_id: str, max_polls: int | None = None) -> dict:
         n = 0
         last = None
-        urls = [self._batch_url(r, batch_id) for r in self._batch_routes()]
+        urls = self._status_urls(batch_id)
         while True:
             r = self._get(urls, f"batch {batch_id} retrieve")
             j = _body_of(r)
@@ -1437,6 +1498,9 @@ class OpenAIProvider(Provider):
 
     TERMINAL = ("completed", "failed", "expired", "cancelled")
 
+    def _status_urls(self, batch_id: str) -> list[str]:
+        return [f"{self.base}/batches/{batch_id}"]
+
     def poll_batch(self, batch_id: str, max_polls: int | None = None) -> dict:
         n = 0
         last = None
@@ -1507,6 +1571,7 @@ def accumulate_sse(lines) -> dict:
     refuses to call a text-less message "empty"."""
     msg: dict = {"content": [], "usage": {}}
     blocks: dict[int, dict] = {}
+    finished = False                    # message_stop, or a message_delta with a stop_reason
     for line in lines:
         line = line.strip() if isinstance(line, str) else line.decode("utf-8").strip()
         if not line.startswith("data:"):
@@ -1537,16 +1602,28 @@ def accumulate_sse(lines) -> dict:
             d = ev.get("delta") or {}
             if "stop_reason" in d:
                 msg["stop_reason"] = d["stop_reason"]
+                finished = finished or d["stop_reason"] is not None
             msg["usage"].update({k: v for k, v in (ev.get("usage") or {}).items() if v is not None})
         elif t == "error":
             err = ev.get("error") or {}
             raise ProviderError(f"stream error: {err.get('type')}: {err.get('message')}")
+        elif t == "message_stop":
+            finished = True
         elif t not in KNOWN_SSE_EVENTS:
             msg.setdefault("_unhandled_events", [])
             if str(t) not in msg["_unhandled_events"]:
                 msg["_unhandled_events"].append(str(t))
     msg["content"] = [blocks[i] for i in sorted(blocks)]
+    if not finished:
+        msg["_incomplete_stream"] = True
     return msg
+
+
+def _content_started(lines) -> bool:
+    """Whether any output event (a content block, or the final message_delta)
+    had arrived on a stream."""
+    return any(isinstance(x, str) and x.startswith("data:")
+               and ('"content_block_' in x or '"message_delta"' in x) for x in lines)
 
 
 def make_provider(provider: str | None, model: str, **kw) -> Provider:

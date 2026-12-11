@@ -408,8 +408,10 @@ class AnthropicBatchWire:
         if req.method == "GET" and "/v1/messages/batches/" in path:
             self.polls += 1
             bid = path.rsplit("/", 1)[1]
+            k = int(bid.split("_")[1]) - 1 if bid.startswith("msgbatch_") else -1
+            n = len(self.submits[k]) if 0 <= k < len(self.submits) else 1
             return httpx.Response(200, json={
-                "id": bid, "processing_status": "ended", "request_counts": {"succeeded": 1},
+                "id": bid, "processing_status": "ended", "request_counts": {"succeeded": n},
                 "results_url": f"https://api.anthropic.com/v1/messages/batches/{bid}/results"})
         raise AssertionError(f"unexpected {req.method} {req.url}")
 

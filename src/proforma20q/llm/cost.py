@@ -10,9 +10,11 @@ to override or extend it::
       claude-opus-5-5: {input: 4.00, output: 20.00, cache_read: 0.20, cache_write: 5.00}
       my-new-model:    {input: 1.00, output: 4.00}
 
-``cache_read`` / ``cache_write`` default to 0.1x / 1.25x ``input`` when omitted
-(Anthropic's prompt-caching multipliers). For OpenAI models set ``cache_write``
-explicitly: OpenAI reports cache-write tokens (``cache_write_tokens``) as a
+``cache_read`` defaults to 0.1x ``input`` when omitted; ``cache_write`` to 1.25x
+``input`` (Anthropic's prompt-caching multiplier), or to 1x ``input`` for an
+OpenAI model (``gpt-*``, ``o*``). A ``cache_write`` that is given is honoured --
+so an old ``cache_write: 0`` for an OpenAI model now makes cache-write tokens
+free; drop it. OpenAI reports cache-write tokens (``cache_write_tokens``) as a
 subset of the prompt tokens, and the adapter moves them out of
 ``input_tokens`` into ``cache_creation_input_tokens`` -- so each token is priced
 once, at ``cache_write``. Where no cache-write price is published, the
@@ -91,7 +93,12 @@ def rate_for(model: str, rates: dict) -> dict | None:
     r = rates[m]
     out = dict(r)
     out.setdefault("cache_read", out["input"] * 0.10)
-    out.setdefault("cache_write", out["input"] * 1.25)
+    # OpenAI cache-write tokens are part of the prompt and have no write
+    # premium: priced at the input rate unless the table says otherwise.
+    # (Anthropic: 1.25x input, its 5-minute cache-write multiplier.)
+    from .providers import infer_provider
+    openai = infer_provider(m) == "openai"
+    out.setdefault("cache_write", out["input"] * (1.0 if openai else 1.25))
     return out
 
 
