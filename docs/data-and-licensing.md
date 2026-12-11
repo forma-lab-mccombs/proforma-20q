@@ -51,7 +51,7 @@ and get immediate access. Authenticate once with `huggingface-cli login` (or
 set `HF_TOKEN`), then:
 
 ```bash
-pip install -e .[data]
+pip install -e '.[data]'
 ```
 
 > **Coarseness is not the test.** Six aggregate moments over a 600,000-row

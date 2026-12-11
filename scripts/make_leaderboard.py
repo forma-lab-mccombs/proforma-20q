@@ -7,8 +7,19 @@ percentage after a small SVG bar (``docs/leaderboard/bars/``), and the MAE ranki
 Run from the repo root: ``python scripts/make_leaderboard.py`` (add ``--check`` to fail if anything on disk is stale).
 To add a model, add its rows to ``leaderboard.csv`` and re-run; the ranks and bars follow from the scores.
 
-CSV columns: ``track`` (full | llm), ``metric`` (r2 | mae), ``model_id`` (stable id), ``name`` (display name),
-``family``, ``score``, ``cells`` (size of the track's common sample).
+CSV columns:
+
+* ``track`` — ``full`` or ``llm``
+* ``metric`` — ``r2`` or ``mae``
+* ``model_id`` — stable id; names the bar image
+* ``name`` — display name
+* ``family`` — one of ``FAMILIES`` below; sets the bar colour
+* ``score`` — the metric, as ``evaluate`` reports it (R² as a fraction, not a percentage)
+* ``cells`` — the size of the track's canonical sample, the same on every row of a track. An entrant's own
+  ``n_complete`` is usually a little smaller (Compustat vintage drift); it goes in the PR description, not here.
+* ``description`` — a few words shown under the name
+* ``link`` — the public repository (or file in it) holding the model and its training code; a path without a
+  scheme is relative to this repository
 """
 import argparse
 import csv
@@ -20,10 +31,9 @@ DATA = ROOT / 'docs' / 'leaderboard' / 'leaderboard.csv'
 README = ROOT / 'README.md'
 START, END = '<!-- leaderboard:start -->', '<!-- leaderboard:end -->'
 
-TRACKS = {
-    'full': ('Full track', 'the paper\'s Full column'),
-    'llm': ('LLM track', 'the paper\'s LLM column'),
-}
+TRACKS = ('full', 'llm')
+METRICS = ('r2', 'mae')
+COLUMNS = ('track', 'metric', 'model_id', 'name', 'family', 'score', 'cells', 'description', 'link')
 # family -> (bar colour in light mode, bar colour in dark mode)
 FAMILIES = {
     'Forma': ('#1f5fbf', '#6ea8ff'),
@@ -32,36 +42,52 @@ FAMILIES = {
     'Foundation model': ('#2f9e8f', '#58c9b9'),
     'Frontier LLM': ('#d9822b', '#f0a45a'),
 }
-LINKS = {
-    'forma_fgrid': 'https://github.com/forma-lab-mccombs/forma-release',
-    'forma_lap05_fgrid': 'https://github.com/forma-lab-mccombs/forma-release',
-    'chronos_raw': 'https://huggingface.co/amazon/chronos-2',
-    'chronos_raw_med': 'https://huggingface.co/amazon/chronos-2',
-}
-WHAT = {
-    'forma_fgrid': '5-seed Gaussian mixture',
-    'forma_lap05_fgrid': '5-seed Laplace mixture',
-    'sklearn_random_forest': 'one forest per item and horizon',
-    'sklearn_elasticnet': 'one model per item and horizon',
-    'ffnn_linear_b50': 'no hidden layer, 5-seed mixture',
-    'ffnn_large_b50': 'three hidden layers, 5-seed mixture',
-    'fade': 'each item fades toward its mean',
-    'naive': 'repeats the same fiscal quarter of an earlier year',
-    'chronos_raw': 'zero-shot, conditional mean',
-    'chronos_raw_med': 'zero-shot, median',
-    'claude_opus_4_8': 'prompted, unstructured arm',
-    'gpt_5_5': 'prompted, unstructured arm',
-    'claude_sonnet_5': 'prompted, unstructured arm',
-}
 MEDALS = {1: '🥇', 2: '🥈', 3: '🥉'}
+
+# Facts about the paper's samples and runs that the CSV does not carry. Update them with the paper.
+LLM_ORIGINS = 2103  # forecast origins in the fixed-budget LLM sample
+# The structured prompt arm of each LLM, which the LLM track does not rank (the unstructured arm scores higher).
+STRUCTURED_ARM = (('Opus 4.8', 0.1834), ('GPT-5.5', 0.1774), ('Sonnet 5', 0.1435))
+GBM_CELLS = 127_191_014  # Chained GBM's 25-target sample, which puts it on neither track
+NUMBER_WORDS = {1: 'One', 2: 'Two', 3: 'Three', 4: 'Four', 5: 'Five', 6: 'Six', 7: 'Seven', 8: 'Eight', 9: 'Nine'}
+
+
+class LeaderboardError(ValueError):
+    """leaderboard.csv is malformed; the message says which row and how to fix it."""
 
 
 def load():
     with DATA.open(newline='', encoding='utf-8') as f:
-        rows = list(csv.DictReader(f))
-    for r in rows:
-        r['score'] = float(r['score'])
-        r['cells'] = int(r['cells'])
+        reader = csv.DictReader(f)
+        if tuple(reader.fieldnames or ()) != COLUMNS:
+            raise LeaderboardError(f'{DATA.name} must have the columns {", ".join(COLUMNS)} '
+                                   f'(found {", ".join(reader.fieldnames or ())})')
+        rows = list(reader)
+    seen = set()
+    for n, r in enumerate(rows, 2):  # line 1 is the header
+        where = f'{DATA.name} line {n} ({r["model_id"] or "no model_id"})'
+        if r['track'] not in TRACKS or r['metric'] not in METRICS:
+            raise LeaderboardError(f'{where}: track must be one of {TRACKS} and metric one of {METRICS}')
+        if r['family'] not in FAMILIES:
+            raise LeaderboardError(f'{where}: family {r["family"]!r} is not one of {", ".join(FAMILIES)}; '
+                                   f'use one of those or add it, with its bar colours, to FAMILIES in {Path(__file__).name}')
+        if not r['link']:
+            raise LeaderboardError(f'{where}: link is empty; every entry links to the code of its model and training')
+        key = (r['track'], r['metric'], r['model_id'])
+        if key in seen:
+            raise LeaderboardError(f'{where}: duplicate row for {key}')
+        seen.add(key)
+        try:
+            r['score'], r['cells'] = float(r['score']), int(r['cells'])
+        except ValueError as e:
+            raise LeaderboardError(f'{where}: {e}') from None
+    for track in TRACKS:
+        if not any(r['track'] == track and r['metric'] == 'r2' for r in rows):
+            raise LeaderboardError(f'{DATA.name}: the {track} track has no r2 rows')
+        cells = {r['cells'] for r in rows if r['track'] == track}
+        if len(cells) != 1:
+            raise LeaderboardError(f'{DATA.name}: the {track} track has rows with different cells {sorted(cells)}; '
+                                   f'cells is the canonical sample size and is the same on every row of a track')
     return rows
 
 
@@ -70,7 +96,15 @@ def ranked(rows, track, metric):
     return sorted(sel, key=lambda r: r['score'], reverse=(metric == 'r2'))
 
 
-def fmt(x, metric):
+def ranks(data):
+    """Competition ranking: tied scores share a rank (1, 2, 2, 4)."""
+    out = []
+    for i, r in enumerate(data, 1):
+        out.append(out[-1] if out and r['score'] == data[i - 2]['score'] else i)
+    return out
+
+
+def fmt(x):
     s = f'{abs(x):.4f}'
     return ('−' + s) if x < 0 else s
 
@@ -117,62 +151,58 @@ def r2_cell(track, r):
 
 
 def model_cell(r):
-    link = LINKS.get(r['model_id'])
-    name = f'[{r["name"]}]({link})' if link else r['name']
-    return f'**{name}**<br><sub>{WHAT.get(r["model_id"], "")}</sub>'
+    return f'**[{r["name"]}]({r["link"]})**<br><sub>{r["description"]}</sub>'
 
 
-def table_r2(rows, track):
-    data = ranked(rows, track, 'r2')
-    out = ['| # | Model | Type | R² ↑ |', '|:-:|---|---|--:|']
-    for i, r in enumerate(data, 1):
-        out.append(f'| {MEDALS.get(i, i)} | {model_cell(r)} | {r["family"]} | {r2_cell(track, r)} |')
+def table(rows, track, metric):
+    data = ranked(rows, track, metric)
+    head = 'R² ↑' if metric == 'r2' else 'MAE ↓'
+    out = [f'| # | Model | Type | {head} |', '|:-:|---|---|--:|']
+    for rank, r in zip(ranks(data), data):
+        score = r2_cell(track, r) if metric == 'r2' else f'`{fmt(r["score"])}`'
+        out.append(f'| {MEDALS.get(rank, rank)} | {model_cell(r)} | {r["family"]} | {score} |')
     return '\n'.join(out)
-
-
-def table_mae(rows, track):
-    out = ['| # | Model | Type | MAE ↓ |', '|:-:|---|---|--:|']
-    for i, r in enumerate(ranked(rows, track, 'mae'), 1):
-        out.append(f'| {MEDALS.get(i, i)} | {model_cell(r)} | {r["family"]} | `{fmt(r["score"], "mae")}` |')
-    return '\n'.join(out)
-
-
-# The structured prompt arm of each LLM, which the LLM track does not rank (the unstructured arm scores higher).
-STRUCTURED_ARM = (('Opus 4.8', 0.1834), ('GPT-5.5', 0.1774), ('Sonnet 5', 0.1435))
 
 
 def readme_block(rows):
     full_n = ranked(rows, 'full', 'r2')[0]['cells']
     llm_n = ranked(rows, 'llm', 'r2')[0]['cells']
+    n_llm = sum(r['family'] == 'Frontier LLM' for r in ranked(rows, 'llm', 'r2'))
+    n_llm = NUMBER_WORDS.get(n_llm, str(n_llm))
     structured = ', '.join(f'{m} {pct(v)}%' for m, v in STRUCTURED_ARM)
     return f'''{START}
 <!-- Generated by scripts/make_leaderboard.py from docs/leaderboard/leaderboard.csv. Do not edit by hand. -->
 
-Scores are **change-space R²** of conditional-mean forecasts, in percent; higher is better. Every model in a
-track is scored on the same cells. The two tracks match two columns of the paper's Table 1.
+Scores are **change-space R²** of conditional-mean forecasts, in percent; higher is better. Within a track, every
+model is scored on the same canonical sample. The two tracks match two columns of the paper's Table 1. Each model
+name links to the code of the model and its training.
 
 ### Full track
 
-The trained models and baselines, plus zero-shot Chronos-2, on the paper's Full sample ({full_n:,} cells).
+Trained models, statistical baselines and zero-shot models on the paper's Full sample ({full_n:,} cells).
 
-{table_r2(rows, 'full')}
+{table(rows, 'full', 'r2')}
 
-<details><summary>Absolute error (MAE ↓, median or as-emitted forecasts), Full sample</summary>
+<details><summary>Absolute error (MAE ↓), Full sample</summary>
 
-{table_mae(rows, 'full')}
+MAE is scored on a median forecast, so only models that publish one are ranked here.
+
+{table(rows, 'full', 'mae')}
 
 </details>
 
 ### LLM track
 
-Three frontier LLMs, queried on a fixed-budget sample of 2,103 forecast origins ({llm_n:,} cells), with Forma
-re-scored on the same cells.
+{n_llm} frontier LLMs, queried on a fixed-budget sample of {LLM_ORIGINS:,} forecast origins ({llm_n:,} cells),
+with Forma re-scored on the same cells. The LLMs' links go to the prompting harness and its prompts.
 
-{table_r2(rows, 'llm')}
+{table(rows, 'llm', 'r2')}
 
-<details><summary>Absolute error (MAE ↓, median or as-emitted forecasts), LLM sample</summary>
+<details><summary>Absolute error (MAE ↓), LLM sample</summary>
 
-{table_mae(rows, 'llm')}
+MAE is scored on a median forecast, or on the LLM's answer as given.
+
+{table(rows, 'llm', 'mae')}
 
 </details>
 
@@ -182,7 +212,7 @@ re-scored on the same cells.
 - Each LLM is ranked on its better prompt arm, the unstructured one. The structured arm scores lower:
   {structured}.
 - The paper's LLM column also re-scores the other models on the LLM sample; only Forma is repeated here.
-- Chained GBM covers only 25 targets (127,191,014 cells), so it is on neither track.
+- Chained GBM covers only 25 targets ({GBM_CELLS:,} cells), so it is on neither track.
 - Random Forest was trained without a fixed seed (a cuML issue), so a rerun reproduces the protocol, not
   the published forests bit for bit.
 
@@ -194,6 +224,8 @@ re-scored on the same cells.
 
 
 def splice(text, block):
+    if START not in text or END not in text:
+        raise LeaderboardError(f'{README.name} must contain the markers {START} and {END}')
     a, b = text.index(START), text.index(END) + len(END)
     return text[:a] + block.rstrip('\n') + text[b:]
 
@@ -202,10 +234,13 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--check', action='store_true', help='exit 1 if the README block or a bar image is stale')
     args = ap.parse_args()
-    rows = load()
+    try:
+        rows = load()
+        readme = README.read_text(encoding='utf-8')
+        new_readme = splice(readme, readme_block(rows))
+    except LeaderboardError as e:
+        sys.exit(f'error: {e}')
     files = render(rows)
-    readme = README.read_text(encoding='utf-8')
-    new_readme = splice(readme, readme_block(rows))
     stale = [p for p, svg in files.items() if not p.exists() or p.read_text(encoding='utf-8') != svg]
     orphans = [p for p in BARS.glob('*.svg') if p not in files]
     if new_readme != readme:
@@ -213,7 +248,7 @@ def main():
     if args.check:
         if stale or orphans:
             print('stale (run python scripts/make_leaderboard.py):',
-                  *[str(p.relative_to(ROOT)) for p in stale + orphans])
+                  *[p.relative_to(ROOT).as_posix() for p in stale + orphans])
             sys.exit(1)
         return
     BARS.mkdir(parents=True, exist_ok=True)
@@ -222,7 +257,7 @@ def main():
     for p, svg in files.items():
         p.write_text(svg, encoding='utf-8', newline='\n')
     README.write_text(new_readme, encoding='utf-8', newline='\n')
-    print('wrote', README.name, f'and {len(files)} bars in', BARS.relative_to(ROOT))
+    print('wrote', README.name, f'and {len(files)} bars in', BARS.relative_to(ROOT).as_posix())
 
 
 if __name__ == '__main__':

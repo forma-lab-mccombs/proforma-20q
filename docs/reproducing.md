@@ -118,10 +118,11 @@ bit-identical to the canonical snapshot.
    tolerance). That is a sample-window difference, not a vintage one, and the
    report catches it.
 
-   > The report also prints the fraction of per-column *hashes* that differ. That
-   > is **not a drift measure**: it read **100.0% for both** of those cases,
-   > because one changed cell in 1.34M flips a whole column's hash. It is labelled
-   > as such and never decides pass/fail.
+   > If the canonical statistics are unavailable, the report falls back to
+   > printing the fraction of per-column *hashes* that differ. That is **not a
+   > drift measure**: it read **100.0% for both** of those cases, because one
+   > changed cell in 1.34M flips a whole column's hash. It is labelled as such
+   > and never decides pass/fail.
 
 **Definition of done for a reproduction:** a fresh machine + WRDS login →
 `build --reg-stats canonical` completes → `report-drift` returns **PASS** (exit
@@ -232,6 +233,23 @@ intersected with a model that only covers 25 targets (the paper's GBM column,
 Those masks are *not* part of standard scoring; they are examples of the
 sub-sample analyses the package enables for entrants with structural or budgetary
 coverage limits.
+
+## Scoring from Python
+
+Everything the CLI does is available as a library. The tabular test file a
+build writes is the ground truth:
+
+```python
+from proforma20q.evaluate import evaluate_forecasts
+from proforma20q.baselines.common import load_tabular
+
+truth = load_tabular("data/processed/tabular_test__pf_full__r14_node_optionD_indfe_val8.parquet")
+result = evaluate_forecasts({"mine": "my_forecasts.parquet"}, truth)
+print(result.leaderboard("r2"))
+```
+
+`proforma20q.build.build` and `proforma20q.baselines.run_baselines` are the
+library entry points for `build` and `baselines`.
 
 ## Probabilistic track status
 

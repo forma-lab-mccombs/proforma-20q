@@ -69,7 +69,7 @@ proforma20q build --wrds-user <your_wrds_user>
 # -> authenticates ONCE (see above; expect a Duo push)
 # -> downloads Compustat, processes both views, verifies checksums
 proforma20q report-drift
-# -> the PASS/FAIL vintage-drift verdict (see reproducing.md)
+# -> the PASS/FAIL vintage-drift verdict (see docs/reproducing.md)
 ```
 
 The build ends with a **bit-exact md5 verification**, and on any fresh WRDS

@@ -1,5 +1,14 @@
 # Documentation
 
+Guides to using the benchmark:
+
+- [building.md](building.md): WRDS access, building the data, and the build's details.
+- [reproducing.md](reproducing.md): the reference baselines, checking your build, and the paper's pooled tables.
+- [data-and-licensing.md](data-and-licensing.md): licensing, released artifacts, and companion releases.
+- [../SUBMISSION.md](../SUBMISSION.md): the forecast file format and adding a model to the leaderboard.
+
+The rest of this page describes the technical documentation PDF and the LLM prompts.
+
 ## `release_documentation.pdf`
 
 Detailed technical documentation for the ProForma-20Q benchmark and the Forma

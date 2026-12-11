@@ -181,7 +181,7 @@ def main(argv=None) -> int:
     unset = [k for k, v in ARTIFACTS.items() if str(v).startswith("REPLACE_WITH")]
     if unset:
         raise SystemExit("This script has unfilled release placeholders: " + ", ".join(unset)
-                         + ". Set the md5s (see README) first.")
+                         + ". Set the md5s (see docs/data-and-licensing.md) first.")
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)

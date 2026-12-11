@@ -170,13 +170,20 @@ self-check asserts each model's `n_metric` equals the block's `n_complete`.
 
 ## Adding a model to the leaderboard
 
-**Only open-source entries are accepted.** Your entry must link to a public
-repository, under an open-source licence, that specifies the model and its
-training: the model code, the training code and configuration, and the steps
-to go from a `proforma20q build` to your forecast file.
+**Entries must publish their code.** Every leaderboard row links to a public
+repository that specifies the model and its training: the model code, the
+training code and configuration, and the steps to go from a `proforma20q build`
+to your forecast file. The repository may use any licence that lets others read
+and run the code for research.
 [`forma-lab-mccombs/forma-release`](https://github.com/forma-lab-mccombs/forma-release)
-is an example of what that looks like. A score alone, or one backed only by a
-paper, is not listed.
+shows what that looks like. A score alone, or one backed only by a paper, is not
+listed.
+
+**Exception: prompted LLMs (LLM track).** A closed model can enter the LLM
+track if its prompts and the harness that queries it and parses its answers are
+public. For the current entries that is
+[`scripts/llm`](https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm)
+in forma-release, with the prompts also in [`docs/prompts/`](docs/prompts/).
 
 To submit:
 
@@ -191,12 +198,23 @@ To submit:
        --grid-rows   data/artifacts/full_sample_grid_rows.parquet
    ```
 
-   Report the `n_complete` it prints alongside the score. If your model cannot
-   cover the Full sample, open an issue before submitting.
+   Note the `n_complete` it prints. On a fresh WRDS pull it is usually a little
+   below the canonical 379,859,933 cells, because Compustat revises its history
+   ([details](docs/reproducing.md#reproducing-the-papers-pooled-tables)). If your
+   model cannot cover the Full sample, open an issue before submitting.
 2. **Open a pull request** that adds your rows to
-   [`docs/leaderboard/leaderboard.csv`](docs/leaderboard/leaderboard.csv) (an
-   `r2` row, plus an `mae` row if you have a median forecast), re-runs
-   `python scripts/make_leaderboard.py`, and adds your repository link to
-   `LINKS` in that script.
-3. **In the PR description**, give the link to your repository, the md5 of your
-   forecast file, and the exact commands that produced it.
+   [`docs/leaderboard/leaderboard.csv`](docs/leaderboard/leaderboard.csv) and
+   re-runs `python scripts/make_leaderboard.py`. Add an `r2` row, plus an `mae`
+   row if you have a median forecast. In the CSV:
+   - `cells` is the track's canonical sample size (379,859,933 for the Full
+     track), the same on every row. Do not put your own `n_complete` there.
+   - `family` is one of `Forma`, `Machine learning`, `Statistical`,
+     `Foundation model` or `Frontier LLM`. Propose a new one in the PR if none
+     fits.
+   - `description` is a few words shown under the name, and `link` points to
+     your repository.
+
+   The script stops with a message naming the row if one of these is wrong.
+3. **In the PR description**, give the link to your repository, your
+   `n_complete`, the md5 of your forecast file, and the exact commands that
+   produced it.

@@ -17,7 +17,7 @@ them.
 5. Read exit codes directly, not through a pipe.
 6. Never commit data.
 7. Keep scratch work outside the repository.
-8. Leaderboard entries need a public open-source repository.
+8. Leaderboard entries need public model and training code.
 
 ---
 
@@ -95,9 +95,10 @@ Two specific traps:
 
 ## 3. Resource preconditions — check before launching, not after
 
-Measured on the canonical 1970–2024 panel on a 64 GB workstation. The download
-and linear-family timings come from an earlier run on a train split ~15%
-smaller, so treat them as lower bounds:
+Measured on the canonical 1970–2024 panel on a 64 GB workstation, with two
+exceptions. The download was timed on an earlier pull of a slightly smaller
+universe. The linear-family timings come from a train split ~15% smaller than
+the canonical one, so expect them to run somewhat longer:
 
 | step | wall | peak RSS |
 |---|---|---|
@@ -161,18 +162,20 @@ violation, not a style issue.
 Write intermediate panels, logs, and experiments outside the clone. Do not add
 helper scripts to `scripts/` as a side effect of a task; propose them.
 
-## 8. Leaderboard entries need a public open-source repository
+## 8. Leaderboard entries need public model and training code
 
-The leaderboard lists only models whose model and training code are public under
-an open-source licence (the rules are in
-[SUBMISSION.md](SUBMISSION.md#adding-a-model-to-the-leaderboard)).
+The leaderboard lists only models whose model and training code are in a public
+repository. Prompted LLMs on the LLM track are the one exception: for them, the
+public prompts and query harness suffice. The rules are in
+[SUBMISSION.md](SUBMISSION.md#adding-a-model-to-the-leaderboard).
 
 - Do not add a row to `docs/leaderboard/leaderboard.csv` for a model without such
-  a repository, however good its score.
+  a repository, however good its score. Every row needs a `link`.
 - Do not hand-edit the leaderboard block in README.md or the bar images. Edit
   the CSV and run `python scripts/make_leaderboard.py`; CI fails if they drift.
-- A leaderboard score is a Full-sample score (`evaluate --sample-mask`). Report
-  its `n_complete` with it.
+- A Full-track score comes from `evaluate --sample-mask` on the Full-sample
+  mask. The CSV's `cells` column is the canonical sample size; report your own
+  `n_complete` separately, never in its place.
 
 ---
 
