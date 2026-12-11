@@ -464,8 +464,22 @@ def test_a_tag_specific_local_file_is_held_to_the_same_pin(empty_reference_dir):
 
     local = _write_reg_stats(cfg.canonical_reg_stats_path("my_tag"))
     assert local.name != cfg.canonical_reg_stats_path().name
-    with pytest.raises(LocalArtifactMismatchError):
+    with pytest.raises(LocalArtifactMismatchError) as e:
         cfg.ensure_canonical_reg_stats("my_tag")
+    # It refuses rather than falling through -- and says which file it found,
+    # that it is not the published one, and what removing it would do.
+    msg = str(e.value)
+    assert str(local) in msg and "TAG-SPECIFIC" in msg and "'my_tag'" in msg
+    assert md5sum(local) in msg and cfg.REG_STATS_MD5 in msg
+    assert "remove or rename that file" in msg
+    assert "the published file, fetched and md5-verified" in msg
+
+    # with a canonical-tag copy present, that is what removing it falls back to
+    canon = _write_reg_stats(cfg.canonical_reg_stats_path(), shift=1.0)
+    with pytest.raises(LocalArtifactMismatchError) as e:
+        cfg.ensure_canonical_reg_stats("my_tag")
+    assert str(local) in str(e.value).split("TAG-SPECIFIC")[0]
+    assert f"the canonical-tag copy {canon}" in str(e.value)
 
 
 def test_a_local_copy_of_the_published_file_is_used_without_a_fetch(
@@ -514,7 +528,7 @@ _PROVENANCE_KEYS = {"schema_version", "suffix", "dataset_tag", "package_version"
                     "built_at", "reg_stats", "views"}
 _REG_KEYS = {"space", "source_path", "source_md5", "canonical_pin_md5",
              "matches_canonical_pin", "written_file", "written_md5"}
-_VIEW_KEYS = {"built_at", "package_version", "reg_stats_space",
+_VIEW_KEYS = {"built_at", "package_version", "reg_stats_space", "reg_stats_source_path",
               "reg_stats_source_md5", "reg_stats_written_md5"}
 
 
@@ -562,6 +576,8 @@ def test_build_writes_a_provenance_sidecar(tmp_path, raw_path):
     # which views were built
     assert list(prov["views"]) == ["tabular"]
     assert set(prov["views"]["tabular"]) == _VIEW_KEYS
+    # a call that finished leaves nothing marked incomplete (the key is absent)
+    assert "views_incomplete" not in prov
 
     # No Compustat-derived value: every leaf is a string, a bool, null, or the
     # schema version. Not a float, and not a count.
@@ -624,18 +640,23 @@ def test_provenance_accumulates_views_and_flags_a_mixed_directory(tmp_path, raw_
     assert prov["views"]["tabular"]["built_at"] == tab_built_at   # carried forward
     assert not any("MIXED" in ln for ln in provenance_lines(prov))
 
-    # rebuild only the tuple view against different statistics
+    # rebuild only the tuple view against different statistics: the views now
+    # come from calls with different --reg-stats, and the record says so. The
+    # statistics file (the tabular view's) is left as it was.
     other = pd.read_parquet(first["reg_stats"], engine="fastparquet")
     other["mu"] = other["mu"] + 1.0
     other_path = tmp_path / "other_stats.parquet"
     other.to_parquet(other_path, engine="fastparquet", index=False)
+    stats_md5 = md5sum(first["reg_stats"])
     build(raw_path, out, dataset_tag="mix", which=("tuple",), reg_stats=other_path,
           verbose=False)
     prov = read_provenance(out, suffix)
-    assert prov["reg_stats"]["space"] == "path"
+    assert md5sum(first["reg_stats"]) == stats_md5
+    assert prov["reg_stats"]["space"] == "estimate"
+    assert prov["views"]["tuple"]["reg_stats_space"] == "path"
     assert prov["views"]["tabular"]["reg_stats_space"] == "estimate"
     text = "\n".join(provenance_lines(prov))
-    assert "MIXED" in text and "tabular" in text
+    assert "MIXED" in text and "tabular ESTIMATE, tuple PATH" in text
 
     # a view whose files are gone is not carried forward
     for p in out.glob(f"tabular_*__{suffix}.parquet"):
@@ -912,3 +933,226 @@ def test_build_report_drift_propagates_the_code_and_says_the_build_finished(
     assert "NOT COMPARED" in cap.err
     assert "The build itself completed" in cap.err
     assert (tmp_path / "out" / "tabular_test__pf_full__mine.parquet").exists()
+
+
+# --------------------------------------------------------------------------- #
+# Review fixes: the judged view's target space, unfinished views, HTTP statuses
+# --------------------------------------------------------------------------- #
+def _canonical_stand_in(monkeypatch, empty_reference_dir) -> Path:
+    """A local statistics file treated as the published one: the pin is set to
+    its digest, so `--reg-stats canonical` resolves to it without a fetch."""
+    import proforma20q.config as cfg
+    local = _write_reg_stats(cfg.canonical_reg_stats_path())
+    monkeypatch.setattr(cfg, "REG_STATS_MD5", md5sum(local))
+    return local
+
+
+def _publish_this_build(built: Path, tmp_path: Path, monkeypatch) -> None:
+    """Make `report-drift` (no --reference) compare ``built`` against its own
+    checksums and column statistics -- a PASS, so the test is about what the
+    report says around the verdict."""
+    from proforma20q.checksums import compute_checksums
+    out_json = tmp_path / "checksums_published.json"
+    write_checksums(built, SUFFIX, out_path=out_json, download_date="2026-07-02",
+                    task_version="r14")
+    published = json.loads(out_json.read_text(encoding="utf-8"))
+    core = compute_checksums(built, SUFFIX, include_column_stats=True)
+    doc = {"suffix": SUFFIX, "artifacts": {
+        n: {"n_rows": e["n_rows"], "column_stats": e["column_stats"]}
+        for n, e in core["artifacts"].items() if "column_stats" in e}}
+    monkeypatch.setattr("proforma20q.checksums.load_published_checksums",
+                        lambda *a, **k: published)
+    monkeypatch.setattr("proforma20q.checksums.load_canonical_column_stats", lambda: doc)
+
+
+def test_a_tuple_only_call_does_not_relabel_the_tabular_target_space(
+        tmp_path, raw_path, monkeypatch, capsys, empty_reference_dir):
+    """The documented two-call route: `build --which tabular --reg-stats
+    estimate`, then `build --which tuple` with the default (canonical). The
+    tuple call used to overwrite the statistics file and the record's
+    top-level space, so `report-drift` said "target space : CANONICAL" about
+    tabular data built in ESTIMATE space -- and dropped the "not the published
+    canonical one" note. The judged view is the tabular one; its space is
+    what is reported."""
+    from proforma20q.build import read_provenance, target_space
+
+    _canonical_stand_in(monkeypatch, empty_reference_dir)
+    out = tmp_path / "proc"
+    assert main(["build", "--raw", str(raw_path), "--out", str(out), "--reg-stats",
+                 "estimate", "--which", "tabular", "--no-verify"]) == 0
+    stats = out / f"regularization_stats__{SUFFIX}.parquet"
+    stats_md5 = md5sum(stats)
+    assert main(["build", "--raw", str(raw_path), "--out", str(out),
+                 "--which", "tuple", "--no-verify"]) == 0
+    capsys.readouterr()
+
+    # the tuple-only call left the tabular view's statistics alone ...
+    assert md5sum(stats) == stats_md5
+    prov = read_provenance(out, SUFFIX)
+    assert prov["reg_stats"]["space"] == "estimate"
+    assert prov["reg_stats"]["written_md5"] == stats_md5
+    assert prov["views"]["tabular"]["reg_stats_space"] == "estimate"
+    assert prov["views"]["tuple"]["reg_stats_space"] == "canonical"
+    # ... and the build is in the tabular view's space
+    assert target_space(prov) == "estimate"
+
+    _publish_this_build(out, tmp_path, monkeypatch)
+    rc = main(["report-drift", "--processed", str(out)])
+    text = capsys.readouterr().out
+    # every tabular artifact passes; the synthetic panel's id maps are not the
+    # canonical ones, so the overall verdict is FAIL on those alone
+    assert rc == 1 and "VERDICT: FAIL" in text and "_id_map: " in text
+    assert "[FAIL] tabular_" not in text and text.count("[PASS] tabular_") == 3
+    assert "target space : ESTIMATE" in text
+    assert "target space : CANONICAL" not in text
+    assert "recorded target space is ESTIMATE, not the published canonical one" in text
+    # the views came from calls with different --reg-stats: said prominently
+    assert "MIXED" in text and "tabular ESTIMATE, tuple CANONICAL" in text
+
+
+def test_a_view_whose_build_call_died_is_incomplete_and_fails(
+        tmp_path, raw_path, monkeypatch, capsys):
+    """`--which tabular`, then a `--which tuple` that dies before writing a
+    file. The record used to list completed views only, so the directory read
+    as "tuple not built" and report-drift gave PASS (tabular view only). The
+    call records what it set out to write; an unfinished view is a FAIL."""
+    from proforma20q import build as build_mod
+    from proforma20q.build import build, provenance_lines, read_provenance
+
+    ref, out = tmp_path / "ref", tmp_path / "proc"
+    build(raw_path, ref, which=("tabular", "tuple"), verbose=False)
+    build(raw_path, out, which=("tabular",), verbose=False)
+
+    def _dies(*a, **k):
+        raise MemoryError("killed part-way (test)")
+    with monkeypatch.context() as m:
+        m.setattr(build_mod, "build_tuple", _dies)
+        with pytest.raises(MemoryError):
+            build(raw_path, out, which=("tuple",), verbose=False)
+    assert not list(out.glob(f"tuple_*__{SUFFIX}.parquet"))
+
+    prov = read_provenance(out, SUFFIX)
+    assert list(prov["views"]) == ["tabular"]
+    assert list(prov["views_incomplete"]) == ["tuple"]
+    assert "INCOMPLETE: the tuple view" in "\n".join(provenance_lines(prov))
+
+    rep = report_drift(out, SUFFIX, published=reference_record(ref, SUFFIX))
+    assert rep[f"tuple_test__{SUFFIX}.parquet"] == {"status": "incomplete"}
+    assert rep["_views_incomplete"] == ["tuple"] and rep["_views_not_built"] == []
+    assert rep["_pass"] is False
+    # the tabular view itself is still compared, and passes
+    assert rep[f"tabular_test__{SUFFIX}.parquet"]["pass"] is True
+
+    rc = main(["report-drift", "--processed", str(out), "--reference", str(ref)])
+    text = capsys.readouterr().out
+    assert rc == 1
+    assert "INCOMPLETE: the tuple view was requested by a build call" in text
+    assert "VERDICT: FAIL" in text and "tabular view only" not in text
+    assert "SKIPPED" not in text
+
+    # the bit-exact listing says the same
+    out_json = tmp_path / "c.json"
+    write_checksums(ref, SUFFIX, out_path=out_json, download_date="2026-07-02",
+                    task_version="r14")
+    ver = verify_checksums(out, SUFFIX,
+                           published=json.loads(out_json.read_text(encoding="utf-8")))
+    assert ver[f"tuple_train__{SUFFIX}.parquet"]["status"] == "incomplete"
+
+    # finishing the view clears it (the verdict is then down to the synthetic
+    # panel's non-canonical account id map, which is not under test here)
+    build(raw_path, out, which=("tuple",), verbose=False)
+    assert "views_incomplete" not in read_provenance(out, SUFFIX)
+    rep = report_drift(out, SUFFIX, published=reference_record(ref, SUFFIX))
+    assert rep["_views_incomplete"] == []
+    assert rep[f"tuple_test__{SUFFIX}.parquet"].get("status") != "incomplete"
+
+
+def test_an_unfinished_tabular_view_is_not_compared_and_fails(tmp_path):
+    """The other order: a tabular call that dies leaves stale or partial
+    tabular files. They are not compared (their target space is unknown) and
+    the verdict is FAIL, not a PASS on whatever happens to be on disk."""
+    from proforma20q.build import read_provenance, target_space, write_provenance
+
+    built = _make_processed(tmp_path / "proc", views=("tabular",))
+    ref = tmp_path / "ref"
+    shutil.copytree(built, ref)
+    write_provenance(built, SUFFIX, rebuilding=("tabular",), completed=(),
+                     reg_stats={"space": "estimate", "written_md5": "0" * 32})
+    assert target_space(read_provenance(built, SUFFIX)) == "unknown"
+    rep = report_drift(built, SUFFIX, published=reference_record(ref, SUFFIX))
+    assert rep[f"tabular_val__{SUFFIX}.parquet"] == {"status": "incomplete"}
+    assert rep["_pass"] is False and rep["_views_incomplete"] == ["tabular"]
+
+
+@pytest.mark.parametrize("status", [429, 400, 410])
+def test_an_answered_http_status_is_an_http_error_not_the_network(monkeypatch, status):
+    """A status the Hub actually returned -- a 429 rate limit, a 400, a 410 --
+    was labelled "could not reach ... a network problem". The request got
+    through; it is an HTTP error from the Hub, with its code."""
+    errors = pytest.importorskip("huggingface_hub.errors")
+    from proforma20q.gated import HubHTTPError, HubUnreachableError
+
+    for exc in (_not_cached(_http_error(errors.HfHubHTTPError, "refused (test)", status)),
+                _http_error(errors.HfHubHTTPError, "refused (test)", status)):
+        _stub_download(monkeypatch, exc)
+        with pytest.raises(HubHTTPError) as e:
+            hf_download(FORMA_MODEL_REPO, REG_REMOTE, repo_type="model")
+        msg = str(e.value)
+        assert not isinstance(e.value, HubUnreachableError)
+        assert e.value.status == status and f"HTTP {status}" in msg
+        assert "could not reach" not in msg.lower()
+        assert "does not contain" not in msg and "estimate" not in msg
+        assert isinstance(e.value, GatedArtifactError)
+
+
+def test_listing_classifies_http_statuses_like_the_download(monkeypatch):
+    """`list_repo_files` had no 5xx branch: a 500 was a bare "Failed to list".
+    It is a server error, as on the download path (the phrase is kept), and a
+    429 is an HTTP error, not the network."""
+    hub = pytest.importorskip("huggingface_hub")
+    errors = pytest.importorskip("huggingface_hub.errors")
+    from proforma20q.gated import HubHTTPError, HubUnreachableError
+
+    def _api(exc):
+        class _Api:
+            def list_repo_files(self, *a, **k):
+                raise exc
+        return lambda *a, **k: _Api()
+
+    monkeypatch.setattr(hub, "HfApi", _api(
+        _http_error(errors.HfHubHTTPError, "internal server error (test)", 500)))
+    with pytest.raises(HubUnreachableError) as e:
+        list_repo_files(ARTIFACTS_REPO, repo_type="dataset")
+    assert e.value.kind == "server"
+    assert "Failed to list" in str(e.value) and "HTTP 500" in str(e.value)
+
+    monkeypatch.setattr(hub, "HfApi", _api(
+        _http_error(errors.HfHubHTTPError, "too many requests (test)", 429)))
+    with pytest.raises(HubHTTPError) as e:
+        list_repo_files(ARTIFACTS_REPO, repo_type="dataset")
+    assert e.value.status == 429
+    assert "Failed to list" in str(e.value) and "rate limited" in str(e.value)
+    assert "could not reach" not in str(e.value).lower()
+
+
+def test_a_rate_limit_is_reported_as_such_by_build_and_report_drift(
+        tmp_path, monkeypatch, capsys, empty_reference_dir):
+    errors = pytest.importorskip("huggingface_hub.errors")
+    _stub_download(monkeypatch, _http_error(errors.HfHubHTTPError, "slow down (test)", 429))
+
+    raw = tmp_path / "compustat_fundq.parquet"
+    raw.write_bytes(b"x")
+    _build_must_not_run(monkeypatch)
+    rc = main(["build", "--raw", str(raw), "--out", str(tmp_path / "out")])
+    err = capsys.readouterr().err
+    assert rc == 2
+    assert "answered HTTP 429" in err
+    assert "could not reach" not in err.lower() and "estimate" not in err
+
+    built = _make_processed(tmp_path / "processed")
+    rep = report_drift(built, SUFFIX)
+    assert rep["_pass"] is False and rep["_not_verified_kind"] == "http"
+    assert main(["report-drift", "--processed", str(built)]) == 3
+    out = capsys.readouterr().out
+    assert "VERDICT: NOT VERIFIED" in out and "HTTP 429" in out
+    assert "could not reach Hugging Face" not in out

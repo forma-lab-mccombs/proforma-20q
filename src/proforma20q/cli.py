@@ -110,7 +110,7 @@ def cmd_build(args) -> int:
               "--reg-stats canonical for that.")
     elif reg_stats == "canonical":
         from .config import CANONICAL_TAG, REG_STATS_MD5, ensure_canonical_reg_stats
-        from .gated import (GatedArtifactError, HubUnreachableError,
+        from .gated import (GatedArtifactError, HubHTTPError, HubUnreachableError,
                             LocalArtifactMismatchError)
         # `--tag` names the OUTPUT dataset; the canonical statistics are a fixed
         # published artifact. Only look for a tag-specific one if it exists,
@@ -132,6 +132,15 @@ def cmd_build(args) -> int:
                   f"is small and is cached\nafter the first successful fetch. If you "
                   f"already hold the published file, pass it as\n`--reg-stats <path>`; "
                   f"the build records whether its md5 matches the published pin.",
+                  file=sys.stderr)
+            return 2
+        except HubHTTPError as e:
+            # The Hub answered and refused (a rate limit, a 400, ...). Like the
+            # network case, the file is fine and the remedy is to re-run --
+            # not to build in a different target space.
+            print(f"The build did not start: Hugging Face ({e.host}) answered HTTP "
+                  f"{e.status} for the canonical\nregularization statistics.\n\n{e}\n\n"
+                  f"Nothing was built. Re-run once the Hub accepts the request.",
                   file=sys.stderr)
             return 2
         except LocalArtifactMismatchError as e:
@@ -271,15 +280,21 @@ def _print_verify(processed_dir, suffix) -> None:
         print(f"\nChecksum verify: {rep['_note']} (skipping).")
         return
     print("\n=== Checksum verification (bit-exact) ===")
-    not_built = set()
+    not_built, incomplete = set(), set()
     for name, r in rep.items():
         if name == "all_match":
             continue
         status = r.get("status", "?")
         if status == "not_built":
             not_built.add(name.split("_", 1)[0])
+        elif status == "incomplete":
+            incomplete.add(name.split("_", 1)[0])
         print(f"  {status.replace('_', ' '):>9}  {name}")
     print(f"  ALL MATCH: {rep['all_match']}")
+    if incomplete:
+        print(f"  ({', '.join(sorted(incomplete))} view INCOMPLETE -- a build call "
+              f"started it and did not finish;\n  its files are partial or stale. "
+              f"Rebuild it.)")
     if not_built:
         print(f"  ({', '.join(sorted(not_built))} view not built in this directory -- "
               f"`not built` is not a mismatch, but a build without\n  a view cannot "
@@ -300,7 +315,8 @@ def _print_drift(processed_dir, suffix, reference=None) -> int:
     ====  ==================================================================
     0     PASS -- every view that was built is inside the thresholds
     1     FAIL -- drift beyond a threshold, an artifact missing from a view
-          that was built, or an id-map mismatch
+          that was built, a view a build call started and did not finish
+          (``incomplete``), or an id-map mismatch
     2     nothing was compared -- no build here, a tag the reference does not
           describe, no tabular view to compare, or a reference with nothing
           comparable. A missing precondition, not a verdict on the build
@@ -311,7 +327,7 @@ def _print_drift(processed_dir, suffix, reference=None) -> int:
     Only 0 means the build was checked and passed. 1 is the only code that is
     a finding about the build's contents.
     """
-    from .build import provenance_lines, target_space
+    from .build import provenance_lines, provenance_is_mixed, target_space
     from .checksums import reference_record, report_drift
 
     published = reference_record(reference, suffix) if reference else None
@@ -361,7 +377,7 @@ def _print_drift(processed_dir, suffix, reference=None) -> int:
 
     for name, r in artifacts.items():
         status = r.get("status")
-        if status in ("missing", "extra", "not_built"):
+        if status in ("missing", "extra", "not_built", "incomplete"):
             print(f"  {status.replace('_', ' '):>9}  {name}")
             continue
         if "n_cols_over_threshold" in r:
@@ -433,6 +449,15 @@ def _print_drift(processed_dir, suffix, reference=None) -> int:
     # What the verdict below does and does not cover.
     judged = rep.get("_views_judged") or []
     skipped = rep.get("_views_not_built") or []
+    incomplete = rep.get("_views_incomplete") or []
+    if incomplete:
+        # Requested by a build call that did not finish (per the provenance
+        # record). Not "not built": its files are partial or stale, so it is a
+        # failure of the build, not a view the verdict may leave out.
+        print(f"\n  INCOMPLETE: the {' and '.join(incomplete)} view was requested by a "
+              f"build call that did not finish.\n  Its files (if any) are partial or "
+              f"stale and were NOT compared; this FAILS the build.\n  Rebuild it with "
+              f"`proforma20q build --which {','.join(incomplete)}`.")
     if skipped:
         print(f"\n  SKIPPED: the {' and '.join(skipped)} view was not built in this "
               f"directory, so it was NOT checked.\n  The verdict below covers only "
@@ -481,7 +506,15 @@ def _print_drift(processed_dir, suffix, reference=None) -> int:
           f"|delta coverage| <= {th['max_abs_coverage_delta']}")
     verdict = "PASS" if rep["_pass"] else "FAIL"
     scope = f" ({' and '.join(judged)} view only)" if skipped and judged else ""
+    if incomplete:
+        scope += f" -- {' and '.join(incomplete)} view INCOMPLETE"
+    # The tabular view's target space -- the view the verdict judges -- not
+    # whatever the last build call (perhaps a tuple-only one) asked for.
     space = target_space(rep.get("_provenance"))
+    if provenance_is_mixed(rep.get("_provenance")):
+        print("  NOTE: this directory is MIXED -- its parts were built against "
+              "different regularization statistics\n  (see the provenance lines "
+              "above). The target space below is the tabular view's.")
     if reference:
         # A PASS here must not be readable as canonical verification.
         print(f"  VERDICT: {verdict}{scope} -- relative to a local reference, not "

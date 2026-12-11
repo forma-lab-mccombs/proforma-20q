@@ -80,18 +80,39 @@ def ensure_canonical_reg_stats(tag: str = CANONICAL_TAG) -> Path:
         if local.exists():
             got = md5sum(local)
             if got != REG_STATS_MD5:
+                # Refused outright, never skipped over: a file at the override
+                # path that is not the published one is a mistake to report,
+                # not something to work around silently.
+                if candidate_tag != CANONICAL_TAG:
+                    fallback = canonical_reg_stats_path(CANONICAL_TAG)
+                    instead = (f"the canonical-tag copy {fallback} (if it matches the "
+                               f"pin)" if fallback.exists() else
+                               "the published file, fetched and md5-verified")
+                    which = (
+                        f"This is the TAG-SPECIFIC override for --tag {tag!r}. It is "
+                        f"looked up first, before the\ncanonical-tag copy and the "
+                        f"published download, and because it does not match the\n"
+                        f"published pin the build stops here instead of falling "
+                        f"through to either.\n"
+                        f"\n"
+                        f"  - To use the published statistics: remove or rename that "
+                        f"file; the build then uses\n    {instead}.\n")
+                else:
+                    which = (
+                        "\n"
+                        "  - To use the published statistics: remove or rename that "
+                        "file; they are then fetched and md5-verified.\n")
                 raise LocalArtifactMismatchError(
                     f"The local regularization-statistics file\n"
                     f"  {local}\n"
-                    f"is NOT the published canonical statistics: its md5 is {got}, "
+                    f"was found, and is NOT the published canonical statistics: its "
+                    f"md5 is {got}, "
                     f"the published pin is {REG_STATS_MD5}.\n"
                     f"Refusing to use it as `canonical` -- a build against it would "
                     f"be labelled as the published target space\nwithout being in it. "
                     f"(The check is on the file's bytes, so a re-saved copy with "
                     f"identical values fails it too.)\n"
-                    f"\n"
-                    f"  - To use the published statistics: remove or rename that "
-                    f"file; they are then fetched and md5-verified.\n"
+                    f"{which}"
                     f"  - To build against that file on purpose: pass it as "
                     f"`--reg-stats <path>`. The build records it as a custom\n"
                     f"    target space, and its scores are not comparable to any "

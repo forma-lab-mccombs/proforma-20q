@@ -180,21 +180,36 @@ def _views_expected(processed_dir, suffix: str, present: dict) -> set[str]:
     *missing* -- and a verdict must not fail a build for a view it never set
     out to write. The records close the other direction, so "not built" cannot
     excuse a view that was written and then lost: one the provenance sidecar
-    lists, or -- for the tuple view, which is the only thing that writes them
-    -- one whose id maps are on disk, is still held to its full artifact list.
+    lists (as built, or as started and not finished), or -- for the tuple
+    view, which is the only thing that writes them -- one whose id maps are on
+    disk, is still held to its full artifact list.
     """
     processed_dir = Path(processed_dir)
     views = {v for v in (_view_of(n) for n in present) if v}
-    try:
-        from .build import read_provenance
-        prov = read_provenance(processed_dir, suffix)
-    except ValueError:
-        prov = None
+    prov = _read_provenance_quietly(processed_dir, suffix)
     views |= {v for v in ((prov or {}).get("views") or {}) if v in ARTIFACT_VIEWS}
+    views |= set(_views_incomplete(prov))
     if any((processed_dir / f"{name}__{suffix}.csv").exists()
            for name in ("firm_id_map", "account_id_map", "industry_id_map")):
         views.add("tuple")
     return views
+
+
+def _read_provenance_quietly(processed_dir, suffix: str) -> dict | None:
+    """The build's provenance record, or ``None`` if absent or unreadable."""
+    try:
+        from .build import read_provenance
+        return read_provenance(processed_dir, suffix)
+    except ValueError:
+        return None
+
+
+def _views_incomplete(prov: dict | None) -> list[str]:
+    """Views the provenance record says a build call started and did not
+    finish. ``[]`` for a build with no record (made before records existed):
+    those keep the file-based judgement."""
+    from .build import incomplete_views
+    return [v for v in incomplete_views(prov) if v in ARTIFACT_VIEWS]
 
 
 def compute_checksums(processed_dir, suffix: str, *,
@@ -340,11 +355,13 @@ def attach_column_stats(published: dict, canonical: dict | None = None) -> dict:
 def verify_checksums(processed_dir, suffix: str, published: dict | None = None) -> dict:
     """Bit-exact check: compare each built artifact's md5 to the published one.
 
-    Returns ``{artifact: {"status": ok|mismatch|missing|not_built|extra, "md5":
-    ...}}`` plus an ``"all_match"`` bool. ``not_built`` marks the artifacts of a
-    view this build never wrote (``build --which tabular``), as opposed to
-    ``missing`` ones of a view it did; either way ``all_match`` is False, since
-    a build without a view cannot be the whole published build.
+    Returns ``{artifact: {"status": ok|mismatch|missing|not_built|incomplete|
+    extra, "md5": ...}}`` plus an ``"all_match"`` bool. ``not_built`` marks the
+    artifacts of a view this build never wrote (``build --which tabular``), as
+    opposed to ``missing`` ones of a view it did; ``incomplete`` those of a
+    view a build call started and did not finish (per the provenance record).
+    Any of them makes ``all_match`` False, since such a build cannot be the
+    whole published build.
     """
     published = published or load_published_checksums()
     if published.get("_status") != "populated":
@@ -352,11 +369,15 @@ def verify_checksums(processed_dir, suffix: str, published: dict | None = None) 
     pub = published.get("artifacts", {})
     built = compute_checksums(processed_dir, suffix)["artifacts"]
     expected_views = _views_expected(processed_dir, suffix, built)
+    incomplete = set(_views_incomplete(_read_provenance_quietly(processed_dir, suffix)))
     report: dict = {}
     all_match = True
     for name, pentry in pub.items():
         bentry = built.get(name)
-        if bentry is None:
+        if _view_of(name) in incomplete:
+            report[name] = {"status": "incomplete"}
+            all_match = False
+        elif bentry is None:
             view = _view_of(name)
             not_built = bool(built) and view is not None and view not in expected_views
             report[name] = {"status": "not_built" if not_built else "missing"}
@@ -469,10 +490,13 @@ def report_drift(processed_dir, suffix: str, published: dict | None = None,
     * ``"_pass"`` -- ``True`` / ``False``, or ``None`` when **nothing was
       compared** (``"_note"`` says why). ``None`` is not a pass: the CLI exits
       non-zero on it.
-    * ``"_not_verified"`` (with ``"_not_verified_kind"``: ``network`` / ``gate``
-      / ``not_applicable``) when the canonical statistics could not be fetched
+    * ``"_not_verified"`` (with ``"_not_verified_kind"``: ``network`` / ``http``
+      / ``gate`` / ``not_applicable``) when the canonical statistics could not be fetched
       or applied.
-    * ``"_views_judged"`` / ``"_views_not_built"``, ``"_provenance"`` (the
+    * ``"_views_judged"`` / ``"_views_not_built"`` / ``"_views_incomplete"``
+      (views the provenance record says a build call started and did not
+      finish: their artifacts are ``{"status": "incomplete"}`` and FAIL the
+      verdict -- not compared, and not skipped), ``"_provenance"`` (the
       build's provenance record, or ``None``), and, for a ``--reference``
       comparison, ``"_reference"`` and ``"_reference_provenance"``.
     * ``"_thresholds"``.
@@ -494,6 +518,11 @@ def report_drift(processed_dir, suffix: str, published: dict | None = None,
     pub = published.get("artifacts", {})
     present = artifact_paths(processed_dir, suffix)  # existing files only
     expected_views = _views_expected(processed_dir, suffix, present)
+    # Views a build call set out to write and did not finish. Their files --
+    # if any -- are partial, or stale leftovers of an earlier call, so they are
+    # neither compared nor skipped: every artifact of such a view is
+    # `incomplete`, and the verdict FAILs.
+    incomplete = set(_views_incomplete(_read_provenance_quietly(processed_dir, suffix)))
 
     # The comparison statistics are gated and fetched on demand. `--reference
     # <dir>` computes them locally from a build you already have, so it needs
@@ -503,16 +532,18 @@ def report_drift(processed_dir, suffix: str, published: dict | None = None,
     # would only make an offline machine slow to hear it.
     stats_error = None
     # Why nothing could be compared: `network` (the Hub gave no usable answer),
-    # `gate` (access, md5, a file the repo does not hold) or `not_applicable`
+    # `http` (the Hub answered with a non-auth, non-404, non-5xx status such as
+    # a 429), `gate` (access, md5, a file the repo does not hold) or `not_applicable`
     # (fetched, but not about this build). The verdict is NOT VERIFIED for all
     # three; the reason is kept because the remedy differs, and because a
     # network failure in particular says nothing about the build either way.
     stats_error_kind = None
     hub_host = None
     stats_expected = (any(n.startswith("tabular_") for n in present)
+                      and "tabular" not in incomplete
                       and published.get("_source") is None and _needs_column_stats(pub))
     if stats_expected:
-        from .gated import GatedArtifactError, HubUnreachableError
+        from .gated import GatedArtifactError, HubHTTPError, HubUnreachableError
         try:
             published = attach_column_stats(published)
             pub = published.get("artifacts", {})
@@ -520,6 +551,8 @@ def report_drift(processed_dir, suffix: str, published: dict | None = None,
             stats_error = str(e)
             if isinstance(e, HubUnreachableError):
                 stats_error_kind, hub_host = "network", e.host
+            elif isinstance(e, HubHTTPError):
+                stats_error_kind, hub_host = "http", e.host
             else:
                 stats_error_kind = "gate"
         except (ValueError, KeyError) as e:
@@ -546,6 +579,10 @@ def report_drift(processed_dir, suffix: str, published: dict | None = None,
     views_not_built: set[str] = set()
     for name, pentry in pub.items():
         path = present.get(name)
+        if _view_of(name) in incomplete:
+            report[name] = {"status": "incomplete"}
+            verdicts.append(False)
+            continue
         if path is None:
             view = _view_of(name)
             if present and view is not None and view not in expected_views:
@@ -625,6 +662,7 @@ def report_drift(processed_dir, suffix: str, published: dict | None = None,
     # what tells a reader that such a PASS is not comparability.
     report["_views_judged"] = [v for v in ARTIFACT_VIEWS if v in expected_views]
     report["_views_not_built"] = [v for v in ARTIFACT_VIEWS if v in views_not_built]
+    report["_views_incomplete"] = [v for v in ARTIFACT_VIEWS if v in incomplete]
     try:
         report["_provenance"] = read_provenance(processed_dir, suffix)
     except ValueError as e:
@@ -661,7 +699,12 @@ def report_drift(processed_dir, suffix: str, published: dict | None = None,
     if not have_stats and stats_error is None:
         # Nothing distributional was compared. Say which of the reasons applies
         # -- they have different remedies -- rather than one catch-all.
-        if not any(n.startswith("tabular_") for n in present):
+        if "tabular" in incomplete:
+            report["_note"] = (
+                "the tabular view was started by a build call that did not finish, "
+                "so its files were not compared. Rebuild it with `proforma20q build "
+                "--which tabular`.")
+        elif not any(n.startswith("tabular_") for n in present):
             report["_note"] = (
                 "no tabular artifact was built here, and the drift statistics are "
                 "defined on the tabular view (the tuple view holds raw values), so "

@@ -90,6 +90,23 @@ class HubUnreachableError(GatedArtifactError):
         self.kind = kind
 
 
+class HubHTTPError(GatedArtifactError):
+    """The Hub (or a gateway in front of it) answered, with an HTTP status that
+    is not an access problem (401/403), not "no such file" (404) and not a
+    server error (5xx): a rate limit (429), a bad request (400), a removed
+    resource (410), ...
+
+    The request got through, so this is not a network problem -- and the Hub
+    refused it, so it is not "the repository does not contain the file"
+    either. ``status`` is the code the Hub returned.
+    """
+
+    def __init__(self, message: str, *, status: int, host: str = "huggingface.co"):
+        super().__init__(message)
+        self.status = status
+        self.host = host
+
+
 class LocalArtifactMismatchError(GatedArtifactError):
     """A *local* copy standing in for a pinned artifact does not hash to the pin.
 
@@ -200,8 +217,44 @@ def _scrub(text: str) -> str:
     return re.sub(r"://[^/@\s]+@", "://***@", text)
 
 
+_HTTP_REASONS = {400: "bad request", 405: "method not allowed", 408: "request timeout",
+                 409: "conflict", 410: "gone", 413: "request too large",
+                 429: "too many requests -- rate limited"}
+
+
+def _status_of(exc: BaseException | None):
+    """The HTTP status a Hub exception carries, or ``None``."""
+    return getattr(getattr(exc, "response", None), "status_code", None)
+
+
+def _http_refused(action: str, status: int, cause: BaseException | None, *,
+                  repo_id: str, repo_type: str, prefix: str | None = None) -> HubHTTPError:
+    """The message for an HTTP status the Hub actually answered that is not
+    auth (401/403), not-found (404) or a server error (5xx). The request
+    reached the Hub, so it is not called a network problem."""
+    host = hub_host()
+    reason = _HTTP_REASONS.get(status)
+    head = (f"Hugging Face ({host}) answered HTTP {status}"
+            + (f" ({reason})" if reason else "") + f" while trying to {action}.")
+    lines = [f"{prefix}: {head}" if prefix else head]
+    if cause is not None:
+        lines.append(f"  underlying error: {_scrub(f'{type(cause).__name__}: {cause}')}")
+    lines += ["", "The request reached the Hub and was refused -- this is not a network "
+                  "problem, not a missing\nfile, and not an access problem. Nothing was "
+                  "downloaded."]
+    if status == 429:
+        lines.append("The Hub rate-limits requests: wait a few minutes and re-run. "
+                     "Authenticated requests\n(HF_TOKEN or `hf auth login`) get a "
+                     "higher limit.")
+    else:
+        lines.append("If it persists, report it with the status code above.")
+    lines.append(f"Repository: {repo_url(repo_id, repo_type)}")
+    return HubHTTPError("\n".join(lines), status=status, host=host)
+
+
 def _unreachable(action: str, cause: BaseException | None, *,
-                 repo_id: str, repo_type: str) -> HubUnreachableError:
+                 repo_id: str, repo_type: str,
+                 prefix: str | None = None) -> HubUnreachableError:
     """The one message for every "no usable answer from the Hub" failure.
 
     Says what could not be reached and why, lists what to check, and stops
@@ -242,7 +295,7 @@ def _unreachable(action: str, cause: BaseException | None, *,
         why = ("That is a network problem -- the request got no usable answer "
                "-- not a missing file,\na changed repository layout, or an "
                "access problem. Nothing was downloaded.")
-    lines = [head]
+    lines = [f"{prefix}: {head}" if prefix else head]
     if detail:
         lines.append(f"  underlying error: {detail}")
     lines += ["", why]
@@ -316,10 +369,24 @@ def hf_download(repo_id: str, filename: str, *, repo_type: str = "dataset",
         # not contain <file>; the layout may have changed" blames the
         # repository for the user's network. The real reason is the cause.
         cause = e.__cause__
-        status = getattr(getattr(cause, "response", None), "status_code", None)
+        status = _status_of(cause)
         if status in (401, 403):
             raise _access_hint(repo_id, repo_type,
                                f"HTTP {status}: not authenticated or not authorized") from e
+        if isinstance(cause, RepositoryNotFoundError):
+            raise _access_hint(repo_id, repo_type,
+                               "not found, or you are not authenticated") from e
+        if isinstance(cause, EntryNotFoundError) or status == 404:
+            raise GatedArtifactError(
+                f"{repo_id} does not contain {filename!r}. The repository layout may "
+                f"have changed; see {repo_url(repo_id, repo_type)}"
+            ) from e
+        if isinstance(status, int) and status < 500:
+            # Answered, with something other than auth / not-found / a server
+            # error (a 429 rate limit, a 400, a 410): an HTTP error from the
+            # Hub, not "could not reach" it.
+            raise _http_refused(action, status, cause, repo_id=repo_id,
+                                repo_type=repo_type) from e
         raise _unreachable(action, cause, repo_id=repo_id, repo_type=repo_type) from e
     except GatedRepoError as e:
         raise _access_hint(repo_id, repo_type,
@@ -343,6 +410,9 @@ def hf_download(repo_id: str, filename: str, *, repo_type: str = "dataset",
                                f"HTTP {status}: not authenticated or not authorized") from e
         if isinstance(status, int) and status >= 500:
             raise _unreachable(action, e, repo_id=repo_id, repo_type=repo_type) from e
+        if isinstance(status, int):
+            raise _http_refused(action, status, e, repo_id=repo_id, repo_type=repo_type,
+                                prefix=f"Failed to download {filename!r} from {repo_id}") from e
         raise GatedArtifactError(
             f"Failed to download {filename!r} from {repo_id}: {e}") from e
     except network_errors as e:
@@ -389,10 +459,19 @@ def list_repo_files(repo_id: str, *, repo_type: str = "dataset",
         raise _access_hint(repo_id, repo_type,
                            "not found, or you are not authenticated") from e
     except HfHubHTTPError as e:
-        status = getattr(getattr(e, "response", None), "status_code", None)
+        # Classified exactly as in `hf_download`: auth, then a server error
+        # (the Hub's side -- reported as such, not as a missing repository),
+        # then any other status the Hub answered.
+        status = _status_of(e)
         if status in (401, 403):
             raise _access_hint(repo_id, repo_type,
                                f"HTTP {status}: not authenticated or not authorized") from e
+        if isinstance(status, int) and status >= 500:
+            raise _unreachable(action, e, repo_id=repo_id, repo_type=repo_type,
+                               prefix=f"Failed to list {repo_id}") from e
+        if isinstance(status, int):
+            raise _http_refused(action, status, e, repo_id=repo_id, repo_type=repo_type,
+                                prefix=f"Failed to list {repo_id}") from e
         raise GatedArtifactError(
             f"Failed to list {repo_id}: {e}") from e
     except network_errors as e:
