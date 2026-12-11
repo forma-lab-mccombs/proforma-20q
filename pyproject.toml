@@ -82,3 +82,7 @@ proforma20q = ["configs/*.yaml", "configs/*.json", "checksums.json", "reference/
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+# Dump every thread's stack if a single test runs longer than this, so a hang
+# (e.g. a deadlocked worker pool) shows where it is stuck instead of blocking
+# silently. Built into pytest; the whole suite takes about a minute.
+faulthandler_timeout = 300

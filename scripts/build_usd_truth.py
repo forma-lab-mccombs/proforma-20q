@@ -64,6 +64,14 @@ KEYS. ``quarter`` in the release is ``datadate`` snapped to CALENDAR quarter end
 ``target_quarter`` against this file's ``quarter`` -- NOT against ``quarter``,
 which in the forecast file is the origin.
 
+``quarter`` therefore means two different things in the two files: the REALIZED
+quarter here, the ORIGIN in a forecast (and in a benchmark submission, where a
+``quarter`` column is read as ``origin``). Do not key a forecast on this file's
+``quarter``. ``--quarter-column target_quarter`` writes the realized quarter
+under that name instead, so nothing in the output is called ``quarter`` and the
+merge is ``on=["firm_id", "target_quarter"]``. The default is unchanged. To turn
+dollar forecasts into a submission, see docs/dollar-forecasts.md.
+
 Usage
 -----
   python scripts/build_usd_truth.py \
@@ -305,8 +313,16 @@ def resolve_targets(df: pd.DataFrame, wanted: list[str], *, universe: list[str],
     return [t for t in wanted if t not in unresolvable and t not in absent]
 
 
-def build_usd_truth(raw: pd.DataFrame, targets: list[str] | None = None) -> pd.DataFrame:
-    """Raw fundq pull -> long ``(firm_id, quarter, target, actual_musd)``."""
+def build_usd_truth(raw: pd.DataFrame, targets: list[str] | None = None, *,
+                    quarter_col: str = "quarter") -> pd.DataFrame:
+    """Raw fundq pull -> long ``(firm_id, quarter, target, actual_musd)``.
+
+    ``quarter`` is the REALIZED calendar quarter. ``quarter_col`` names that
+    column in the output (``"target_quarter"`` for a name that cannot be read
+    as a forecast origin); the default keeps ``quarter``.
+    """
+    if quarter_col in ("firm_id", "target", "actual_musd"):
+        raise Precondition(f"--quarter-column cannot be '{quarter_col}'")
     explicit = targets is not None
     for c in ("gvkey", "datadate"):
         if c not in raw.columns:
@@ -387,6 +403,8 @@ def build_usd_truth(raw: pd.DataFrame, targets: list[str] | None = None) -> pd.D
         raise AssertionError(
             f"{dup:,} duplicate (firm_id, quarter, target) rows after melt -- "
             f"(firm_id, quarter) uniqueness or target de-duplication broke")
+    if quarter_col != "quarter":
+        long = long.rename(columns={"quarter": quarter_col})
     return long
 
 
@@ -400,6 +418,10 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--targets", default=None,
                     help="comma list to restrict output (default: all 78)")
+    ap.add_argument("--quarter-column", default="quarter",
+                    help="name of the realized-quarter column in the output "
+                         "(default: quarter; 'target_quarter' is unambiguous -- in "
+                         "a forecast or a submission `quarter` is the ORIGIN)")
     ap.add_argument("--engine", default="fastparquet",
                     help="parquet engine (default: fastparquet, as the package uses)")
     args = ap.parse_args()
@@ -415,16 +437,18 @@ def main() -> int:
     say(f"  {len(raw):,} rows x {len(raw.columns)} columns")
 
     targets = [t.strip() for t in args.targets.split(",")] if args.targets else None
-    long = build_usd_truth(raw, targets)
+    qcol = args.quarter_column
+    long = build_usd_truth(raw, targets, quarter_col=qcol)
 
     out = Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     long.to_parquet(out, engine=args.engine, compression="zstd", index=False)
     say(f"\nWrote {len(long):,} rows to {out} ({out.stat().st_size/1e6:.0f} MB)")
     say(f"  firms {long['firm_id'].nunique():,}  "
-        f"quarters {long['quarter'].nunique()}  "
+        f"quarters {long[qcol].nunique()}  "
         f"targets {long['target'].nunique()}")
-    say("\nMerge with:  forecast.target_quarter  ==  truth.quarter")
+    say(f"\nMerge with:  forecast.target_quarter  ==  truth.{qcol}")
+    say(f"`{qcol}` is the REALIZED quarter, not a forecast origin.")
     return 0
 
 
