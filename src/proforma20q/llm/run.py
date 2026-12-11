@@ -36,9 +36,18 @@ Resuming is the default, and the rule is: **what the provider answered is
 never sent again.** An origin is skipped when the model replied with text
 (truncated replies included), with a refusal, or with a payload the parser
 could not read (``unparsed`` -- kept verbatim, loudly reported, re-extracted
-by ``llm reparse``). Only origins whose call failed (transport / API error,
-errored / expired / canceled batch request) or whose reply is recognizably
-empty are retried.
+by ``llm reparse``), or with a well-formed reply holding no answer text
+(``no_text``: e.g. the output budget spent on reasoning -- paid for, listed at
+the end of the run, re-sent only with ``--retry-empty``). Only origins whose
+call failed (transport / API error, errored / expired / canceled batch
+request) are retried.
+
+One process at a time works in a run directory (``run.lock``, see
+:class:`RunLock`). A batch submission is never repeated automatically: if the
+provider may have accepted it without its id being saved, the next run stops
+until ``--adopt-batch`` / ``--clear-unsubmitted-batch`` says what it is; a
+batch that yields no result is never marked collected on the strength of a
+status alone (``--resubmit-failed-batch`` releases it).
 
 Nothing in a run directory is ever deleted or truncated: the archives are
 append-only (each record flushed and fsynced), ``--overwrite`` renames the
@@ -78,6 +87,7 @@ from .prompt import (
     short_sha,
 )
 from .providers import (
+    NO_TEXT,
     UNPARSED,
     AnthropicProvider,
     Completion,
@@ -121,17 +131,33 @@ def read_archive(path) -> list[dict]:
     return list(iter_jsonl(path))
 
 
-def answered(rec: dict) -> bool:
+def no_text_record(rec: dict) -> bool:
+    """The provider answered with a well-formed reply holding no answer text
+    (``no_text``; e.g. ``max_tokens`` spent on reasoning). A record written
+    before that field existed is recognized by its error text (``legacy``,
+    see :func:`legacy_no_text`)."""
+    if rec.get("completion") or rec.get("unparsed") or rec.get("stop_reason") == "refusal":
+        return False
+    return bool(rec.get("no_text")) or legacy_no_text(rec)
+
+
+def legacy_no_text(rec: dict) -> bool:
+    return ("no_text" not in rec and not rec.get("completion")
+            and str(rec.get("error") or "").startswith(NO_TEXT))
+
+
+def answered(rec: dict, retry_empty: bool = False) -> bool:
     """A record is an answer -- never re-sent -- when the provider replied:
-    with text (truncated replies included), with a refusal, or with a payload
-    the parser could not read (``unparsed``: the reply is in the raw archive).
-    Transport/API errors and recognizably empty replies are retried by the
-    next run."""
+    with text (truncated replies included), with a refusal, with a payload the
+    parser could not read (``unparsed``: the reply is in the raw archive), or
+    with a well-formed reply holding no text (``no_text``: paid for; re-sent
+    only with ``retry_empty``). Transport/API errors are retried by the next
+    run."""
     return (bool(rec.get("completion")) or rec.get("stop_reason") == "refusal"
-            or bool(rec.get("unparsed")))
+            or bool(rec.get("unparsed")) or (not retry_empty and no_text_record(rec)))
 
 
-def successful(records: list[dict]) -> dict[str, dict]:
+def successful(records: list[dict], retry_empty: bool = False) -> dict[str, dict]:
     """custom_id -> the LAST answering record (see :func:`answered`).
 
     A later ``reparsed`` record of the same raw payload that is NOT an answer
@@ -140,12 +166,75 @@ def successful(records: list[dict]) -> dict[str, dict]:
     best: dict[str, dict] = {}
     for r in records:
         cid = r["custom_id"]
-        if answered(r):
+        if answered(r, retry_empty):
             best[cid] = r
         elif (r.get("reparsed") and cid in best and r.get("raw_id")
               and best[cid].get("raw_id") == r.get("raw_id")):
             del best[cid]
     return best
+
+
+LOCK_FILE = "run.lock"
+
+
+class RunLock:
+    """An exclusive lock on one run directory, held for a whole ``llm run``
+    (sync or batch, ``--no-wait`` included) or ``llm reparse``: two processes
+    appending to the same archives, or both submitting a batch, would bill
+    twice. ``run.lock`` is created with ``O_CREAT | O_EXCL`` (atomic on
+    Windows and POSIX), holds the owner's pid, host and start time, and is
+    removed when the run ends. A lock left by a killed process is reported
+    with its contents and is broken only with an explicit ``--break-lock``."""
+
+    def __init__(self, run_dir, *, break_lock: bool = False, what: str = "llm run"):
+        self.path = Path(run_dir) / LOCK_FILE
+        self.break_lock = break_lock
+        self.what = what
+        self.token = None
+
+    def __enter__(self):
+        import os
+        import socket
+        import uuid
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.token = uuid.uuid4().hex
+        body = json.dumps({"pid": os.getpid(), "host": socket.gethostname(), "what": self.what,
+                           "started_at": utc_now(), "token": self.token})
+        for attempt in (1, 2):
+            try:
+                fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            except FileExistsError:
+                try:
+                    held = self.path.read_text(encoding="utf-8", errors="replace")[:500]
+                except OSError:
+                    held = "(unreadable)"
+                if self.break_lock and attempt == 1:
+                    print(f"  --break-lock: breaking the lock on {self.path.parent} held by: {held}")
+                    try:
+                        os.remove(self.path)
+                    except FileNotFoundError:
+                        pass
+                    continue
+                raise SystemExit(
+                    f"ERROR: {self.path.parent} is in use: {self.path} is held by\n    {held}\n"
+                    "  Another `llm run` / `llm reparse` is working in this run directory; two at\n"
+                    "  once could submit (and bill) the same origins twice. Wait for it to finish.\n"
+                    "  If that process is NOT running any more (it was killed), rerun with "
+                    "--break-lock.")
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(body)
+            return self
+        raise SystemExit(f"ERROR: could not take the lock {self.path}")  # pragma: no cover
+
+    def __exit__(self, *exc):
+        import os
+        try:
+            held = json.loads(self.path.read_text(encoding="utf-8"))
+            if held.get("token") == self.token:
+                os.remove(self.path)
+        except (OSError, ValueError):
+            pass
+        return False
 
 
 class Archive:
@@ -173,6 +262,7 @@ class Archive:
             "stop_reason": c.stop_reason, "error": c.error, "batch_id": batch_id,
             # The reply itself: raw_responses.jsonl, record `raw_id`.
             "raw_id": c.raw_id, "http_status": c.http_status, "unparsed": bool(c.unparsed),
+            "no_text": bool(getattr(c, "no_text", False)),
         }
         rec.update(extra)
         if self.log_prompts:
@@ -201,8 +291,14 @@ class RunConfig:
     dry_run: bool = False
     overwrite: bool = False
     log_prompts: bool = True
-    wait: bool = True                  # batch: poll until done (False: submit and exit)
+    wait: bool = True                  # batch: poll until done (False: submit / check once, exit)
     max_polls: int | None = None
+    retry_empty: bool = False          # re-send replies that were answered with no text
+    break_lock: bool = False           # take over a run.lock left by a killed process
+    adopt_batch: str | None = None     # put this id on a submission that never got one
+    clear_unsubmitted_batch: bool = False   # give up a submission that never got an id
+    resubmit_failed_batch: tuple = ()  # release these failed batches' origins for resubmission
+    max_batch_requests: int | None = None   # split a submission into batches of at most N
 
 
 def prepare_origins(paths: BuildPaths, sample: pd.DataFrame, *, industry: bool = True,
@@ -243,7 +339,9 @@ def build_meta(cfg: RunConfig, provider: Provider, system_prompt: str, fingerpri
 
 
 def _uncollected(sc: dict) -> list[dict]:
-    return [b for b in sc["batches"] if not b.get("collected")]
+    """Batches still to collect. A submission that never got an id and was
+    given up deliberately (``--clear-unsubmitted-batch``) is ``cleared``."""
+    return [b for b in sc["batches"] if not b.get("collected") and not b.get("cleared")]
 
 
 def _check_meta(run_dir: Path, meta: dict, overwrite: bool, dry_run: bool = False) -> bool:
@@ -340,6 +438,17 @@ def run(cfg: RunConfig, provider: Provider, *, tuple_frame=None) -> dict:
         print(f"  {sum(skipped.values())} origin(s) cannot be prompted on this build: {skipped}")
 
     run_dir = run_dir_for(cfg.out, cfg.prompt_version, provider.model)
+    if cfg.max_batch_requests is not None and cfg.max_batch_requests < 1:
+        raise SystemExit("ERROR: --max-batch-requests must be at least 1")
+    if cfg.dry_run:                         # writes nothing but its example: no lock
+        return _run_in_dir(cfg, provider, run_dir, meta, sample, fp, system_prompt, origins,
+                           skipped)
+    with RunLock(run_dir, break_lock=cfg.break_lock, what="llm run"):
+        return _run_in_dir(cfg, provider, run_dir, meta, sample, fp, system_prompt, origins,
+                           skipped)
+
+
+def _run_in_dir(cfg, provider, run_dir, meta, sample, fp, system_prompt, origins, skipped) -> dict:
     # Settings check (and --overwrite's move-aside) BEFORE reading the archive:
     # after a move-aside nothing counts as answered any more.
     meta_matches = _check_meta(run_dir, meta, cfg.overwrite, dry_run=cfg.dry_run)
@@ -354,7 +463,7 @@ def run(cfg: RunConfig, provider: Provider, *, tuple_frame=None) -> dict:
         # Replies that reached the raw archive but not responses.jsonl (the
         # process died in between) are answers too: adopt them, do not re-send.
         adopt_orphans(run_dir, provider, by_id, meta, cfg.log_prompts)
-    done = successful(read_archive(run_dir / RESPONSES))
+    done = successful(read_archive(run_dir / RESPONSES), retry_empty=cfg.retry_empty)
     todo = [o for o in origins if o.custom_id not in done]
     if cfg.limit is not None:
         todo = todo[: cfg.limit]
@@ -393,22 +502,52 @@ def run(cfg: RunConfig, provider: Provider, *, tuple_frame=None) -> dict:
             summary.update(_run_sync(provider, system_prompt, todo, archive, cfg.concurrency))
         elif cfg.mode == "batch":
             summary.update(_run_batch(provider, system_prompt, todo, by_id, archive, raw_archive,
-                                      run_dir, cfg))
+                                      run_dir, cfg, n_done=len(done)))
         else:
             raise ValueError(f"unknown mode {cfg.mode!r}")
     finally:
         provider.raw_sink = None
-    after = successful(read_archive(run_dir / RESPONSES))
+    after = successful(read_archive(run_dir / RESPONSES), retry_empty=cfg.retry_empty)
     summary["answered"] = sum(1 for o in origins if o.custom_id in after)
     summary["answered_unparsed"] = sum(1 for o in origins
                                        if after.get(o.custom_id, {}).get("unparsed"))
+    no_text = [after[o.custom_id] for o in origins
+               if o.custom_id in after and no_text_record(after[o.custom_id])]
+    summary["answered_no_text"] = len(no_text)
+    summary["answered_no_text_legacy"] = sum(1 for r in no_text if legacy_no_text(r))
     print(f"  {summary['answered']:,}/{len(origins):,} origins answered "
           f"(archive: {run_dir / RESPONSES})")
     if summary["answered_unparsed"]:
         warn_unparsed(summary["answered_unparsed"], run_dir)
+    if no_text:
+        warn_no_text(no_text)
+    if cfg.retry_empty:
+        records = read_archive(run_dir / RESPONSES)
+        still = successful(records)                 # what counts as answered without the flag
+        n_retry = sum(1 for o in origins if o.custom_id in still and o.custom_id not in after)
+        if n_retry:
+            print(f"  --retry-empty: {n_retry:,} origin(s) answered with no text are still without "
+                  "an answer.")
     if summary.get("batches_blocked"):
         raise SystemExit(_blocked_message(run_dir, summary["batches_blocked"]))
     return summary
+
+
+def warn_no_text(recs: list[dict], limit: int = 20) -> None:
+    """List the origins answered with no answer text (paid; not re-sent)."""
+    legacy = sum(1 for r in recs if legacy_no_text(r))
+    print(f"  NOTE: {len(recs):,} origin(s) were ANSWERED with no answer text (e.g. the output "
+          "budget went to reasoning).\n  They were paid for, the replies are kept verbatim in "
+          f"{RAW_RESPONSES}, and they are NOT sent again:")
+    for r in recs[:limit]:
+        print(f"    {r.get('custom_id')}: stop_reason={r.get('stop_reason')!r} -- {r.get('error')}")
+    if len(recs) > limit:
+        print(f"    ... and {len(recs) - limit:,} more")
+    if legacy:
+        print(f"  {legacy:,} of them are records written before answered-with-no-text was recorded "
+              "(no `no_text` field);\n  earlier versions re-sent such origins on every run, this "
+              "one does not.")
+    print("  To send them again (billed again): rerun with --retry-empty.")
 
 
 def warn_unparsed(n: int, run_dir) -> None:
@@ -498,7 +637,8 @@ def _collect(provider, batch_id, files, by_id, archive, raw_archive) -> dict:
     have = {r["custom_id"]: r for r in read_archive(archive.path) if r.get("batch_id") == batch_id}
     raw_have = raw_archive.batch_index(batch_id)
     seen: set = set()
-    out = {"n_ok": 0, "n_err": 0, "unparsed": [], "non_json": [], "unknown_id": []}
+    out = {"n_ok": 0, "n_err": 0, "n_no_text": 0, "unparsed": [], "non_json": [],
+           "unknown_id": []}
 
     def count(text, is_unparsed) -> None:
         out["n_ok" if text else "n_err"] += 0 if is_unparsed else 1
@@ -529,6 +669,7 @@ def _collect(provider, batch_id, files, by_id, archive, raw_archive) -> dict:
                 if have[cid].get("unparsed"):
                     out["unparsed"].append(cid)
                 count(have[cid].get("completion"), have[cid].get("unparsed"))
+                out["n_no_text"] += no_text_record(have[cid])
                 continue
             c = provider.extract(cid, obj, batch=True, raw_id=raw_id)
             c.custom_id = cid
@@ -536,6 +677,7 @@ def _collect(provider, batch_id, files, by_id, archive, raw_archive) -> dict:
             if c.unparsed:
                 _note_unparsed(c, out["unparsed"])
             count(c.text, c.unparsed)
+            out["n_no_text"] += bool(c.no_text)
     out["n_results"] = len(seen)
     out["unattributed"] = out["non_json"] + out["unknown_id"]
     return out
@@ -553,7 +695,11 @@ def _saved_outputs(run_dir: Path, b: dict) -> list[Path] | None:
 def _blocked_message(run_dir: Path, blocked: list[dict]) -> str:
     lines = [f"ERROR: {len(blocked)} batch(es) could not be fully accounted for:"]
     for b in blocked:
-        if b["n_unattributed"]:
+        if b.get("problem") and not b["n_results"]:
+            lines.append(f"    batch {b['batch_id']}: the provider reports \"{b['problem']}\" and "
+                         f"returned no result for any of its {b['n_requests']:,} request(s) ("
+                         + (", ".join(b["files"]) or "no output file") + ")")
+        elif b["n_unattributed"]:
             lines.append(f"    batch {b['batch_id']}: {b['n_results']:,} of {b['n_requests']:,} "
                          f"origins have a result, and {b['n_unattributed']:,} result line(s) could "
                          "not be matched to an origin, e.g. " + ", ".join(b["examples"]))
@@ -568,77 +714,173 @@ def _blocked_message(run_dir: Path, blocked: list[dict]) -> str:
         "    the saved file(s): no download, no API call for that batch, nothing written twice.",
         "  - An empty or wrong download: rename the saved batch_output__<id>.jsonl (keep it) and",
         "    rerun the same command; the results are then fetched again.",
-        f"  To give up instead, set \"collected\": true on the batch in {run_dir / BATCH_SIDECAR};",
-        "  the next run then resubmits every origin without an answer."]
+        "  - A batch the provider reports as failed / expired / cancelled: check it in the provider's",
+        "    (or gateway's) console first -- a status alone is not proof that nothing was processed.",
+        "  To give up on a batch and have its origins without an answer submitted (and billed) again,",
+        "  rerun with --resubmit-failed-batch <batch id> (repeatable)."]
     return "\n".join(lines)
 
 
-def _run_batch(provider, system_prompt, todo, by_id, archive, raw_archive, run_dir, cfg) -> dict:
+def _stale_message(run_dir: Path, stale: list[dict], provider) -> str:
+    s = stale[0]
+    when = s.get("started_at")
+    err = f"\n  The submission failed with: {s['submit_error']}" if s.get("submit_error") else ""
+    extra = (f"\n  Its input file was uploaded as {s['input_file_id']} (look for a batch made from it)."
+             if s.get("input_file_id") else "")
+    return (
+        f"ERROR: {run_dir / BATCH_SIDECAR} records a batch submission that never got an id\n"
+        f"  (started {when}, {s.get('n_requests')} request(s)): the request was sent but its id was "
+        "never saved,\n  so the provider MAY have accepted it -- and will bill it."
+        f"{err}{extra}\n"
+        "  Nothing is resubmitted automatically. Check the batch list:\n"
+        f"      {provider.batch_list_hint()}\n"
+        f"  for a batch created at about {when} with {s.get('n_requests')} request(s). Then rerun the "
+        "same command with\n"
+        "      --adopt-batch <batch id>       if it is there (it is then polled and collected), or\n"
+        "      --clear-unsubmitted-batch      if it is certainly NOT there (its origins are then\n"
+        "                                     submitted again -- billed again if it did exist).")
+
+
+def _now() -> str:
+    return pd.Timestamp.now(tz="UTC").isoformat()
+
+
+def _resolve_stale(sc: dict, run_dir: Path, provider, cfg, scrub) -> None:
+    """Stop on a submission that never got an id, unless the user said what
+    it is: ``--adopt-batch <id>`` or ``--clear-unsubmitted-batch``."""
+    stale = [b for b in _uncollected(sc) if not b.get("batch_id")]
+    known = {b.get("batch_id") for b in sc["batches"] if b.get("batch_id")}
+    if cfg.adopt_batch and cfg.adopt_batch in known and not stale:
+        print(f"  --adopt-batch {cfg.adopt_batch}: already recorded in {BATCH_SIDECAR}")
+        return
+    if not stale:
+        if cfg.adopt_batch or cfg.clear_unsubmitted_batch:
+            raise SystemExit(f"ERROR: {run_dir / BATCH_SIDECAR} has no submission without an id; "
+                             "--adopt-batch / --clear-unsubmitted-batch do not apply.")
+        return
+    if cfg.adopt_batch:
+        if cfg.adopt_batch in known:
+            raise SystemExit(f"ERROR: --adopt-batch {cfg.adopt_batch}: that id is already recorded "
+                             f"for another submission in {run_dir / BATCH_SIDECAR}.")
+        s = stale[0]
+        s.update({"batch_id": cfg.adopt_batch, "adopted_at": _now(), "adopted_by": "--adopt-batch"})
+        _save_sidecar(run_dir, sc, scrub)
+        print(f"  --adopt-batch: the submission started {s.get('started_at')} is now batch "
+              f"{cfg.adopt_batch}; it is polled and collected, not resubmitted")
+        stale = stale[1:]
+    elif cfg.clear_unsubmitted_batch:
+        for s in stale:
+            s.update({"cleared": True, "cleared_at": _now(), "cleared_by": "--clear-unsubmitted-batch"})
+        _save_sidecar(run_dir, sc, scrub)
+        print(f"  --clear-unsubmitted-batch: {len(stale)} submission(s) without an id given up (kept in "
+              f"{BATCH_SIDECAR}, marked cleared); their origins are submitted again")
+        stale = []
+    if stale:
+        raise SystemExit(_stale_message(run_dir, stale, provider))
+
+
+def _submit(provider, system_prompt, chunk, sc, run_dir, scrub, part: str | None) -> dict:
+    """Submit one batch. A marker is saved first, so a crash between the
+    provider accepting the batch and its id being saved is detectable; it is
+    removed only when the provider certainly accepted nothing."""
+    marker = {"batch_id": None, "provider": provider.name, "model": provider.model,
+              "started_at": _now(), "collected": False, "n_requests": len(chunk)}
+    if part:
+        marker["part"] = part
+    if getattr(provider, "batch_route", None):
+        marker["batch_route"] = provider.batch_route
+    sc["batches"].append(marker)
+    _save_sidecar(run_dir, sc, scrub)
+    try:
+        info = provider.submit_batch((o.custom_id, system_prompt, o.user_msg) for o in chunk)
+    except BaseException as e:
+        if getattr(e, "batch_maybe_created", None) is False:
+            sc["batches"].remove(marker)        # certainly not accepted: nothing to collect
+            _save_sidecar(run_dir, sc, scrub)
+            raise
+        # A 5xx, a timeout, an id-less 200, an interrupt: the provider MAY have
+        # accepted it. Keep the marker; the next run stops until the user says
+        # what it is (--adopt-batch / --clear-unsubmitted-batch).
+        marker.update(getattr(e, "submit_info", None) or {})
+        marker["submit_error"] = scrub(f"{type(e).__name__}: {e}")[:500]
+        marker["submit_failed_at"] = _now()
+        try:
+            _save_sidecar(run_dir, sc, scrub)
+        finally:
+            print(scrub(_stale_message(run_dir, [marker], provider)))
+        raise
+    marker.update(info)
+    marker["submitted_at"] = _now()
+    try:
+        _save_sidecar(run_dir, sc, scrub)
+    except BaseException:
+        # The provider ACCEPTED the batch; its id must not die with us.
+        print(f"\n  !!! batch {marker.get('batch_id')} was ACCEPTED by the provider but its id "
+              f"could not be saved to {run_dir / BATCH_SIDECAR}.\n  !!! Rerun with --adopt-batch "
+              f"{marker.get('batch_id')}, or it will be paid for and never collected.\n")
+        raise
+    print(f"  submitted batch {marker['batch_id']} ({marker['n_requests']:,} requests"
+          + (f", part {part}" if part else "") + f"); sidecar {run_dir / BATCH_SIDECAR}")
+    return marker
+
+
+def _run_batch(provider, system_prompt, todo, by_id, archive, raw_archive, run_dir, cfg,
+               n_done: int = 0) -> dict:
     sc = _load_sidecar(run_dir)
     out = {"batches_collected": 0}
     scrub = provider.scrub
+    _resolve_stale(sc, run_dir, provider, cfg, scrub)
     pending = _uncollected(sc)
-    stale = [b for b in pending if not b.get("batch_id")]
-    if stale:
-        raise SystemExit(
-            f"ERROR: {run_dir / BATCH_SIDECAR} records a batch submission that never got an id\n"
-            f"  (started {stale[0].get('started_at')}): the process died between sending the batch\n"
-            "  and saving its id, so the provider MAY have accepted it. Check your provider's batch\n"
-            "  console; then delete that entry from batch.json (or add its \"batch_id\") and rerun.")
+    release = set(cfg.resubmit_failed_batch or ())
     if not pending:
         if not todo:
             print("  nothing to submit")
             return out
-        # Persist a marker first: a crash between the provider accepting the
-        # batch and the id being saved is then detectable (see above).
-        marker = {"batch_id": None, "provider": provider.name, "model": provider.model,
-                  "started_at": pd.Timestamp.now(tz="UTC").isoformat(), "collected": False,
-                  "n_requests": len(todo)}
-        if getattr(provider, "batch_route", None):
-            marker["batch_route"] = provider.batch_route
-        sc["batches"].append(marker)
-        _save_sidecar(run_dir, sc, scrub)
-        try:
-            info = provider.submit_batch((o.custom_id, system_prompt, o.user_msg) for o in todo)
-        except ProviderError:
-            sc["batches"].remove(marker)        # the provider answered with a refusal:
-            _save_sidecar(run_dir, sc, scrub)   # nothing was accepted
-            raise
-        marker.update(info)
-        marker.update({"submitted_at": pd.Timestamp.now(tz="UTC").isoformat()})
-        info = marker
-        try:
-            _save_sidecar(run_dir, sc, scrub)
-        except BaseException:
-            # The provider ACCEPTED the batch; its id must not die with us.
-            print(f"\n  !!! batch {info.get('batch_id')} was ACCEPTED by the provider but its id "
-                  f"could not be saved to {run_dir / BATCH_SIDECAR}.\n  !!! Put "
-                  f"\"batch_id\": \"{info.get('batch_id')}\" on the pending entry there before "
-                  "rerunning, or it will be paid for and never collected.\n")
-            raise
-        print(f"  submitted batch {info['batch_id']} ({info['n_requests']:,} requests); "
-              f"sidecar {run_dir / BATCH_SIDECAR}")
-        pending = [info]
+        n_collected = sum(1 for b in sc["batches"] if b.get("collected"))
+        if n_collected:
+            print(f"  NOTE: this run directory already has {n_collected:,} collected batch(es) and "
+                  f"{n_done:,} answered origin(s);\n  about to submit {len(todo):,} NEW request(s) "
+                  "(billed) for origins without an answer.")
+        size = cfg.max_batch_requests or len(todo)
+        chunks = [todo[i:i + size] for i in range(0, len(todo), size)]
+        pending = []
+        for k, chunk in enumerate(chunks, 1):
+            part = f"{k}/{len(chunks)}" if len(chunks) > 1 else None
+            pending.append(_submit(provider, system_prompt, chunk, sc, run_dir, scrub, part))
+        if not cfg.wait:
+            print("  --no-wait: rerun the same command (with --no-wait to check once and exit) "
+                  "to poll and collect.")
+            return out
     else:
         print(f"  resuming {len(pending)} uncollected batch(es) from {run_dir / BATCH_SIDECAR} "
-              "(not resubmitting)")
-    if not cfg.wait:
-        print("  --no-wait: rerun the same command to poll and collect.")
-        return out
+              "(not resubmitting)" + ("; --no-wait: one status check each" if not cfg.wait else ""))
+    max_polls = 1 if not cfg.wait else cfg.max_polls
     for b in pending:
         bid = b["batch_id"]
         files = _saved_outputs(run_dir, b)
         if files is None:
-            status = provider.poll_batch(bid, max_polls=cfg.max_polls)
+            status = provider.poll_batch(bid, max_polls=max_polls)
             if not provider.batch_done(status):
-                print(f"  batch {bid} still running; rerun to collect.")
+                st = status.get("processing_status") or status.get("status")
+                print(f"  batch {bid} still running (status {st!r}, "
+                      f"{status.get('request_counts') or {}}); rerun to collect.")
                 continue
             problem = provider.batch_problem(status)
+            # The provider's final status object, verbatim, in the raw archive too.
+            raw_archive.write(None, status, batch_id=bid, kind="batch_status",
+                              outcome="final_status", http_status=200)
             # Save the provider's output to disk, verbatim, BEFORE parsing it;
             # then record where it is, so a rerun never downloads it again.
-            names = provider.download_batch_outputs(bid, status, run_dir)
+            try:
+                names = provider.download_batch_outputs(bid, status, run_dir)
+            except ProviderError:
+                b["download_attempts"] = getattr(provider, "batch_download_attempts", {})
+                if not (problem and bid in release):
+                    _save_sidecar(run_dir, sc, scrub)
+                    raise
+                names = []                  # a failed batch with nothing to fetch: released below
             b["output_files"] = names
-            b["downloaded_at"] = pd.Timestamp.now(tz="UTC").isoformat()
+            b["downloaded_at"] = _now()
             # Enough to fetch the results again by hand: the provider's final
             # status object, its file ids, and the URL each file came from.
             b["final_status"] = status
@@ -647,6 +889,9 @@ def _run_batch(provider, system_prompt, todo, by_id, archive, raw_archive, run_d
                     b[key] = status[key]
             if getattr(provider, "batch_downloads", None):
                 b["output_urls"] = dict(provider.batch_downloads)
+            if getattr(provider, "batch_download_attempts", None):
+                # Every route tried, with its HTTP status: a fallback is on record.
+                b["download_attempts"] = dict(provider.batch_download_attempts)
             if problem:
                 b["problem"] = problem
             _save_sidecar(run_dir, sc, scrub)
@@ -660,6 +905,7 @@ def _run_batch(provider, system_prompt, todo, by_id, archive, raw_archive, run_d
         res = _collect(provider, bid, files, by_id, archive, raw_archive)
         n_ok, n_err, n_unp = res["n_ok"], res["n_err"], len(res["unparsed"])
         b["n_succeeded"], b["n_errored"], b["n_unparsed"] = n_ok, n_err, n_unp
+        b["n_no_text"] = res["n_no_text"]
         # Lines that are not a result of this run stay in the saved file, and
         # are counted here and in the run summary.
         n_bad = len(res["unattributed"])
@@ -668,20 +914,28 @@ def _run_batch(provider, system_prompt, todo, by_id, archive, raw_archive, run_d
         out["batch_unknown_custom_id"] = out.get("batch_unknown_custom_id", 0) + len(res["unknown_id"])
         n_req = b.get("n_requests") or 0
         n_absent = n_req - res["n_results"] if n_req else None     # origins with no result line
-        if (n_bad and (n_absent is None or n_absent > 0)) or \
-                (n_req and not res["n_results"] and not problem):
+        blocked = ((n_bad and (n_absent is None or n_absent > 0))
+                   or (n_req and not res["n_results"]))
+        if blocked and bid in release:
+            # The user looked and gave up on this batch: its origins without an
+            # answer become eligible for resubmission (billed again).
+            b["released_at"], b["released_by"] = _now(), "--resubmit-failed-batch"
+            print(f"  --resubmit-failed-batch {bid}: released; its {max(n_absent or 0, 0):,} "
+                  "origin(s) without a result are submitted (and billed) again by the next run")
+        elif blocked:
             # Marking the batch collected would resubmit (and bill again) every
             # origin without a result -- but here that may be wrong: a line we
             # could not attribute may be one of their answers, or the download
-            # holds no result at all for a batch the provider did not report
-            # as failed. Leave it uncollected; a rerun re-parses the saved file.
+            # holds no result at all (whatever status the provider or gateway
+            # reports: a status alone is not proof nothing was processed).
+            # Leave it uncollected; a rerun re-parses the saved file.
             b["collect_blocked"] = {"n_unattributed": n_bad, "examples": res["unattributed"][:5],
-                                    "n_results": res["n_results"],
-                                    "at": pd.Timestamp.now(tz="UTC").isoformat()}
+                                    "n_results": res["n_results"], "problem": problem,
+                                    "at": _now()}
             _save_sidecar(run_dir, sc, scrub)
             out.setdefault("batches_blocked", []).append(
                 {"batch_id": bid, "n_unattributed": n_bad, "examples": res["unattributed"][:3],
-                 "n_results": res["n_results"], "n_requests": n_req,
+                 "n_results": res["n_results"], "n_requests": n_req, "problem": problem,
                  "files": [f.name for f in files]})
             continue
         if n_bad:
@@ -691,14 +945,16 @@ def _run_batch(provider, system_prompt, todo, by_id, archive, raw_archive, run_d
                   "counted and left in the saved file.")
         b.pop("collect_blocked", None)
         b["collected"] = True
-        b["collected_at"] = pd.Timestamp.now(tz="UTC").isoformat()
+        b["collected_at"] = _now()
         _save_sidecar(run_dir, sc, scrub)
         out["batches_collected"] += 1
         if problem:
             out.setdefault("batch_problems", []).append(problem)
             print(scrub(f"  WARNING: batch {bid} did not complete normally: {problem}"))
         n_missing = b.get("n_requests", 0) - n_ok - n_err - n_unp
-        print(f"  batch {bid}: {n_ok:,} answered, {n_err:,} errored"
+        n_nt = res["n_no_text"]
+        print(f"  batch {bid}: {n_ok:,} answered, {n_err - n_nt:,} errored"
+              + (f", {n_nt:,} answered with NO text (kept, not re-sent)" if n_nt else "")
               + (f", {n_unp:,} answered but UNPARSED (kept, not re-sent)" if n_unp else "")
               + (f", {n_missing:,} with no result" if n_missing > 0 else "")
               + " (origins without an answer are resubmitted by the next run)")
@@ -760,7 +1016,15 @@ _EXTRACTED = ("completion", "thinking", "usage", "stop_reason", "error")
 
 
 def reparse(run_dir, provider: Provider | None = None, *, everything: bool = False,
-            resend_unparsed: bool = False) -> dict:
+            resend_unparsed: bool = False, break_lock: bool = False) -> dict:
+    """See :func:`_reparse`. Appends to the run's archive, so it holds the run
+    directory's lock (:class:`RunLock`) while it works."""
+    with RunLock(run_dir, break_lock=break_lock, what="llm reparse"):
+        return _reparse(run_dir, provider, everything=everything, resend_unparsed=resend_unparsed)
+
+
+def _reparse(run_dir, provider: Provider | None = None, *, everything: bool = False,
+             resend_unparsed: bool = False) -> dict:
     """Re-extract a run's replies from ``raw_responses.jsonl`` with the current
     parser -- after a parser fix -- and append the result to ``responses.jsonl``.
     **Never calls an API**, needs no key and no build; nothing is rewritten or
@@ -796,7 +1060,7 @@ def reparse(run_dir, provider: Provider | None = None, *, everything: bool = Fal
     referenced = {r.get("raw_id") for r in records if r.get("raw_id")}
     out = {"run_dir": str(run_dir), "unparsed_before": n_unparsed, "recovered": 0,
            "released_for_resend": 0, "still_unparsed": 0, "changed": 0, "unchanged": 0,
-           "raw_missing": 0, "orphans": 0}
+           "raw_missing": 0, "orphans": 0, "no_text": 0}
     archive = Archive(run_dir / RESPONSES, meta, True, scrub=provider.scrub)
 
     def supersede(rec: dict, **fields) -> None:
@@ -814,10 +1078,10 @@ def reparse(run_dir, provider: Provider | None = None, *, everything: bool = Fal
         was_unparsed = bool(rec.get("unparsed"))
         c = extract_raw(provider, raw_rec)
         new = {"completion": c.text, "thinking": c.thinking, "usage": c.usage,
-               "stop_reason": c.stop_reason, "error": c.error}
+               "stop_reason": c.stop_reason, "error": c.error, "no_text": bool(c.no_text)}
         if c.unparsed:
             if was_unparsed and resend_unparsed:
-                supersede(rec, completion=None, unparsed=False,
+                supersede(rec, completion=None, unparsed=False, no_text=False,
                           error=f"released for re-send by `llm reparse --resend-unparsed` "
                                 f"(was: {rec.get('error')})")
                 out["released_for_resend"] += 1
@@ -827,7 +1091,10 @@ def reparse(run_dir, provider: Provider | None = None, *, everything: bool = Fal
         if was_unparsed:
             supersede(rec, **new, unparsed=False)
             is_answer = bool(c.text) or c.stop_reason == "refusal"
-            out["recovered" if is_answer else "released_for_resend"] += 1
+            if c.no_text:
+                out["no_text"] += 1           # answered, no text: kept (llm run --retry-empty re-sends)
+            else:
+                out["recovered" if is_answer else "released_for_resend"] += 1
         elif all(rec.get(k) == new[k] for k in _EXTRACTED):
             out["unchanged"] += 1
         elif rec.get("completion") and not c.text:
@@ -841,6 +1108,9 @@ def reparse(run_dir, provider: Provider | None = None, *, everything: bool = Fal
     print(f"Reparse {run_dir}: {n_unparsed:,} answered-but-unparsed origin(s)"
           + (f"; re-extracted every record with a raw payload ({out['changed']:,} changed, "
              f"{out['unchanged']:,} unchanged)" if everything else ""))
+    if out["no_text"]:
+        print(f"  answered with no text: {out['no_text']:,} (kept, not re-sent; `llm run "
+              "--retry-empty` sends them again)")
     print(f"  recovered: {out['recovered']:,}; released for re-send: "
           f"{out['released_for_resend']:,}; still unparsed (not re-sent): "
           f"{out['still_unparsed']:,}")

@@ -277,48 +277,6 @@ def test_openai_sync_retries_then_succeeds():
     assert c.text == "Q1: a=1" and calls["n"] == 2
 
 
-class _FakeStream:
-    def __init__(self, msg):
-        self.msg = msg
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        return False
-
-    def get_final_message(self):
-        return self.msg
-
-
-class _FakeMsg(dict):
-    def to_dict(self):
-        return dict(self)
-
-
-class _FakeSDK:
-    def __init__(self):
-        self.kwargs = None
-        outer = self
-
-        class _Messages:
-            def stream(self, **kw):
-                outer.kwargs = kw
-                return _FakeStream(_FakeMsg(_msg([{"type": "thinking", "thinking": "t"},
-                                                  {"type": "text", "text": "Q1: a=1"}])))
-        self.messages = _Messages()
-
-
-def test_anthropic_sync_uses_sdk_stream_with_thinking_in_extra_body():
-    sdk = _FakeSDK()
-    p = PV.AnthropicProvider(model="claude-opus-5-5", api_key="k", sdk_client=sdk)
-    c = p.complete("SYS", "USER", "cid")
-    assert c.text == "Q1: a=1" and c.thinking == "t" and c.custom_id == "cid"
-    assert sdk.kwargs["extra_body"] == {"thinking": {"type": "adaptive", "display": "summarized"},
-                                        "output_config": {"effort": "high"}}
-    assert "thinking" not in sdk.kwargs and sdk.kwargs["model"] == "claude-opus-5-5"
-
-
 # ---------------------------------------------------------------------------
 # review regressions
 # ---------------------------------------------------------------------------
@@ -437,53 +395,48 @@ def test_gateway_sync_retries_then_fails_cleanly():
     assert calls["n"] == 2
 
 
-def test_sdk_request_carries_exactly_the_explicit_key(monkeypatch):
-    """Builds a real request with the installed SDK (no network), so it checks
-    whichever SDK line is installed: 0.x sends the key as x-api-key, 2.x as
-    `Authorization: Bearer`. Either way exactly our key goes out, never an
-    ambient ANTHROPIC_AUTH_TOKEN, and never to an ambient ANTHROPIC_BASE_URL."""
+def test_anthropic_sync_with_a_key_streams_over_plain_http(monkeypatch):
+    """With ANTHROPIC_API_KEY the sync call takes the SAME plain-HTTP streaming
+    path as the gateway: the SDK is never built to send, the key goes out as
+    x-api-key only (never an ambient ANTHROPIC_AUTH_TOKEN / BASE_URL), and the
+    request body is byte-identical to the gateway path's for the same
+    settings -- and equal to what the SDK call used to send."""
     anthropic = pytest.importorskip("anthropic")
-    from anthropic._models import FinalRequestOptions
+    PV.anthropic_api_version()                  # (cached; reads the SDK's default header)
     monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "ambient-secret")
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://ambient.example")
-    client = PV.AnthropicProvider(model="claude-opus-5-5", api_key="sk-explicit")._sdk()
-    req = client._build_request(FinalRequestOptions(method="post", url="/v1/messages",
-                                                    json_data={}))
-    h = {k.lower(): v for k, v in req.headers.items()}
-    assert str(req.url).startswith(PV.ANTHROPIC_BASE)
-    creds = [v for k, v in h.items() if k in ("x-api-key", "authorization")]
-    assert creds and all("sk-explicit" in v for v in creds), h
-    assert "ambient-secret" not in json.dumps(h)
 
-
-def test_sdk_sync_on_the_wire_sends_only_the_key(monkeypatch):
-    """The real SDK (0.x/1.x, which accept an httpx client) over a mock
-    transport: the request carries x-api-key only, at the default base URL."""
-    anthropic = pytest.importorskip("anthropic")
-    if int(anthropic.__version__.split(".")[0]) >= 2:
-        pytest.skip("SDK 2.x sends through its own bundled transport")
-    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "ambient-secret")
-    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://ambient.example")
-    seen = {}
+    def boom(*a, **k):
+        raise AssertionError("SDK constructed to send a request")
+    monkeypatch.setattr(anthropic, "Anthropic", boom)
+    seen = []
 
     def handler(req):
-        seen["url"] = str(req.url)
-        seen["headers"] = {k.lower(): v for k, v in req.headers.items()}
-        seen["body"] = json.loads(req.content)
+        seen.append(req)
         return httpx.Response(200, text=_sse(SSE_EVENTS),
                               headers={"content-type": "text/event-stream"})
 
-    real = anthropic.Anthropic
-
-    def with_mock(**kw):
-        return real(http_client=httpx.Client(transport=httpx.MockTransport(handler)), **kw)
-    monkeypatch.setattr(anthropic, "Anthropic", with_mock)
-    c = PV.AnthropicProvider(model="claude-opus-5-5", api_key="sk-explicit").complete("S", "U", "c")
-    assert c.text == "Q1: a=1" and c.thinking == "hm"
-    assert seen["url"].startswith("https://api.anthropic.com/v1/messages")
-    assert seen["headers"]["x-api-key"] == "sk-explicit" and "authorization" not in seen["headers"]
-    assert seen["body"]["thinking"]["type"] == "adaptive"
-    assert seen["body"]["output_config"] == {"effort": "high"}
+    keyed = PV.AnthropicProvider(model="claude-opus-5-5", api_key="sk-explicit",
+                                 http_client=_client(handler))
+    gw = PV.AnthropicProvider(model="claude-opus-5-5", base_url="https://api.anthropic.com",
+                              extra_headers={"x-portkey-api-key": "pk-gateway-1"},
+                              http_client=_client(handler))
+    c = keyed.complete("SYS", "USER", "cid")
+    assert c.text == "Q1: a=1" and c.thinking == "hm" and c.usage["output_tokens"] == 42
+    gw.complete("SYS", "USER", "cid")
+    k_req, g_req = seen
+    assert str(k_req.url) == "https://api.anthropic.com/v1/messages"
+    assert k_req.content == g_req.content                              # byte for byte
+    h = {k.lower(): v for k, v in k_req.headers.items()}
+    assert h["x-api-key"] == "sk-explicit" and "authorization" not in h
+    assert h["anthropic-version"] == PV.anthropic_api_version()
+    assert "ambient-secret" not in json.dumps(h)
+    # what the SDK call sent: request_params with thinking/output_config in
+    # extra_body, streamed -- the same JSON object
+    p = keyed.request_params("SYS", "USER")
+    extra = {k: p.pop(k) for k in ("thinking", "output_config")}
+    assert json.loads(k_req.content) == {**p, **extra, "stream": True}
+    assert json.loads(k_req.content)["output_config"] == {"effort": "high"}
 
 
 def test_gateway_batch_results_fetched_through_the_gateway():

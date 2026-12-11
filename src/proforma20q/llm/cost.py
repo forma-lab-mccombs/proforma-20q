@@ -11,8 +11,13 @@ to override or extend it::
       my-new-model:    {input: 1.00, output: 4.00}
 
 ``cache_read`` / ``cache_write`` default to 0.1x / 1.25x ``input`` when omitted
-(Anthropic's prompt-caching multipliers; OpenAI caching has no write premium --
-set ``cache_write: 0``). A model id is matched exactly, or as a table key plus
+(Anthropic's prompt-caching multipliers). For OpenAI models set ``cache_write``
+explicitly: OpenAI reports cache-write tokens (``cache_write_tokens``) as a
+subset of the prompt tokens, and the adapter moves them out of
+``input_tokens`` into ``cache_creation_input_tokens`` -- so each token is priced
+once, at ``cache_write``. Where no cache-write price is published, the
+built-in OpenAI rows price them at the input rate, i.e. exactly as before they
+were split out. A model id is matched exactly, or as a table key plus
 a date suffix (``-YYYYMMDD`` / ``-YYYY-MM-DD``), so a dated id prices as its
 alias. Nothing else matches: ``gpt-5.5-pro`` is NOT priced as ``gpt-5.5``, nor
 ``claude-opus-5-6`` as ``claude-opus-5``. An unpriced model is reported with
@@ -41,7 +46,13 @@ DEFAULT_RATES: dict[str, dict[str, float]] = {
     "claude-sonnet-5-5": {"input": 2.00, "output": 10.00, "cache_read": 0.10},
     "claude-sonnet-5": {"input": 2.00, "output": 10.00},
     "claude-haiku-5-5": {"input": 0.10, "output": 0.50},
-    "gpt-5.5": {"input": 5.00, "output": 30.00, "cache_read": 0.50, "cache_write": 0.0},
+    # OpenAI: cache_write = input. No separate cache-write price is published;
+    # cache-write tokens are part of the prompt total and were billed as plain
+    # input before the usage split them out, so this prices them unchanged.
+    "gpt-5.5": {"input": 5.00, "output": 30.00, "cache_read": 0.50, "cache_write": 5.00},
+    # OpenAI pricing page, short context (<= 272K input). Batch API: exactly half
+    # (input 1.00, cached 0.05, output 5.00) = the default batch_discount 0.5.
+    "gpt-6.2-sol": {"input": 2.00, "output": 10.00, "cache_read": 0.10, "cache_write": 2.00},
 }
 
 USAGE_KEYS = ("input_tokens", "output_tokens", "cache_creation_input_tokens",
@@ -93,6 +104,15 @@ def cost_of(usage: dict, rate: dict, multiplier: float = 1.0) -> float:
     ) / 1_000_000.0
 
 
+def _is_answer(rec: dict) -> bool:
+    """A record of a reply the provider answered (and billed): text, a
+    refusal, an unparsed payload, or a reply with no text (also as recorded
+    before ``no_text`` existed)."""
+    from .providers import NO_TEXT
+    return bool(rec.get("completion") or rec.get("stop_reason") == "refusal" or rec.get("unparsed")
+                or rec.get("no_text") or str(rec.get("error") or "").startswith(NO_TEXT))
+
+
 def summarize_cost(records: list[dict], model: str, *, batch: bool | None = None,
                    rates_path=None, max_tokens: int | None = None) -> dict:
     """Aggregate usage over archive records (every billed call, including ones
@@ -111,13 +131,20 @@ def summarize_cost(records: list[dict], model: str, *, batch: bool | None = None
     # or the same (batch, origin) collected twice -- count once; the LAST
     # record wins, since a re-extraction may have read the usage correctly.
     calls: dict = {}
+    last: dict = {}
     for i, rec in enumerate(records):
-        if not rec.get("usage"):
-            continue
         bid = rec.get("batch_id")
         key = (("raw", rec["raw_id"]) if rec.get("raw_id")
                else ("batch", bid, rec.get("custom_id")) if bid else ("record", i))
+        last[key] = rec
+        if not rec.get("usage"):
+            continue
         calls[key] = rec
+    # Answers (paid calls) for which no usage was recorded anywhere: their cost
+    # is missing from the total, so they are counted and reported.
+    no_usage = sum(1 for key, rec in last.items()
+                   if _is_answer(rec) and not any((calls.get(key) or {}).get("usage", {}).get(k)
+                                                  for k in USAGE_KEYS))
     for rec in calls.values():
         u = rec["usage"]
         bid = rec.get("batch_id")
@@ -149,4 +176,5 @@ def summarize_cost(records: list[dict], model: str, *, batch: bool | None = None
             # (None: no call reported any). Already inside output_tokens.
             "reasoning_tokens": reasoning if n_reasoning else None,
             "reasoning_tokens_calls": n_reasoning,
+            "answered_without_usage": no_usage,
             "note": None if rate else f"no rate for {model!r}; pass --rates"}

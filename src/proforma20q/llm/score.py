@@ -151,6 +151,7 @@ def build_forecast(run_dir, processed, tag: str | None = None, sample_path=None,
     n_trunc = n_scored = 0
     adherence = []
     prompt_mismatch = 0
+    no_text: list[dict] = []
     for o in origins:
         rec = answered.get(o.custom_id)
         if rec is None:
@@ -160,9 +161,15 @@ def build_forecast(run_dir, processed, tag: str | None = None, sample_path=None,
             # answered_unparsed: the provider replied, but in a shape the parser
             # could not read. The reply is in raw_responses.jsonl; it is not
             # re-sent and not scored until `llm reparse` recovers it.
+            # answered_no_text: a well-formed reply with no answer text (e.g.
+            # max_tokens spent on reasoning). Paid for; not re-sent unless
+            # `llm run --retry-empty`; listed with its stop reason.
             why = ("refusal" if rec.get("stop_reason") == "refusal"
-                   else "answered_unparsed" if rec.get("unparsed") else "empty_completion")
+                   else "answered_unparsed" if rec.get("unparsed") else "answered_no_text")
             drops[why] = drops.get(why, 0) + 1
+            if why == "answered_no_text":
+                no_text.append({"custom_id": o.custom_id, "stop_reason": rec.get("stop_reason"),
+                                "error": rec.get("error"), "legacy_record": "no_text" not in rec})
             continue
         if rec.get("stop_reason") in ("max_tokens", "length", "max_output_tokens"):
             n_trunc += 1
@@ -186,6 +193,7 @@ def build_forecast(run_dir, processed, tag: str | None = None, sample_path=None,
         "mean_item_adherence": float(np.mean(adherence)) if adherence else None,
         "n_rows": int(len(df)),
         "n_rows_clipped": int((df["prediction"].abs() >= MAX_ABS_ZSCORE).sum()) if len(df) else 0,
+        "answered_no_text": no_text,
     }
     if prompt_mismatch:
         print(f"  WARNING: {prompt_mismatch} answered origin(s) were prompted with a different "
@@ -193,6 +201,14 @@ def build_forecast(run_dir, processed, tag: str | None = None, sample_path=None,
     if drops.get("answered_unparsed"):
         from .run import warn_unparsed
         warn_unparsed(drops["answered_unparsed"], run_dir)
+    if no_text:
+        print(f"  dropped {len(no_text):,} origin(s) answered with no answer text:")
+        for d in no_text[:20]:
+            print(f"    {d['custom_id']}: stop_reason={d['stop_reason']!r} -- {d['error']}"
+                  + ("  (record from before `no_text` was recorded)" if d["legacy_record"] else ""))
+        if len(no_text) > 20:
+            print(f"    ... and {len(no_text) - 20:,} more (score_report.json lists them all)")
+        print("  They are not re-sent; `llm run --retry-empty` sends them again (billed again).")
     return df, report
 
 

@@ -436,14 +436,25 @@ def test_missing_key_fails_once_up_front(build, capsys):
                  str(pdir), "--tag", TAG, "--out", str(tmp / "runs"), "--dry-run"]) == 0
 
 
-def test_failed_batch_is_reported_and_its_origins_resubmitted(build, capsys):
+def test_failed_batch_is_blocked_until_released_then_resubmitted(build, capsys):
+    """A batch the provider reports as failed, with no result at all, is never
+    marked collected on the strength of the status alone; its origins are
+    resubmitted only after --resubmit-failed-batch."""
     p = FakeProvider(problem="batch failed: invalid_request bad model (line 1)")
-    s = R.run(_cfg(build, mode="batch"), p)
-    out = capsys.readouterr().out
-    assert "did not complete normally" in out and "bad model" in out
-    assert s["batch_problems"] and s["answered"] == 0
+    with pytest.raises(SystemExit, match="--resubmit-failed-batch") as ei:
+        R.run(_cfg(build, mode="batch"), p)
+    assert "bad model" in str(ei.value) and "no result for any" in str(ei.value)
     sc = json.loads((_run_dir(build) / R.BATCH_SIDECAR).read_text())
-    assert "bad model" in sc["batches"][0]["problem"]
+    assert "bad model" in sc["batches"][0]["problem"] and not sc["batches"][0]["collected"]
+    with pytest.raises(SystemExit, match="--resubmit-failed-batch"):   # a rerun: still blocked
+        R.run(_cfg(build, mode="batch"), p)
+    assert len(p.submitted) == 1
+    s = R.run(_cfg(build, mode="batch", resubmit_failed_batch=("b1",)), p)
+    out = capsys.readouterr().out
+    assert "did not complete normally" in out and "released" in out
+    assert s["batch_problems"] and s["answered"] == 0 and len(p.submitted) == 1
+    sc = json.loads((_run_dir(build) / R.BATCH_SIDECAR).read_text())
+    assert sc["batches"][0]["collected"] and sc["batches"][0]["released_by"]
     p2 = FakeProvider()
     s2 = R.run(_cfg(build, mode="batch"), p2)
     assert len(p2.submitted) == 1 and s2["answered"] == s2["n_prompted"]
@@ -485,13 +496,34 @@ def test_rejected_submit_leaves_no_marker(build):
     class Rejecting(FakeProvider):
         def submit_batch(self, requests):
             list(requests)
-            raise ProviderError("batch create failed: HTTP 400 -- nope")
+            e = ProviderError("batch create failed: HTTP 400 -- nope")
+            e.batch_maybe_created = False                   # a definite rejection
+            raise e
     with pytest.raises(ProviderError):
         R.run(_cfg(build, mode="batch"), Rejecting())
     sc = json.loads((_run_dir(build) / R.BATCH_SIDECAR).read_text())
     assert sc["batches"] == []
     s = R.run(_cfg(build, mode="batch"), FakeProvider())          # and a rerun just works
     assert s["answered"] == s["n_prompted"]
+
+
+def test_an_ambiguous_submit_failure_keeps_the_marker(build):
+    """An error that does not say the provider accepted nothing keeps the
+    marker: the next run stops instead of resubmitting."""
+    from proforma20q.llm.providers import ProviderError
+
+    class Ambiguous(FakeProvider):
+        def submit_batch(self, requests):
+            list(requests)
+            raise ProviderError("batch create failed: HTTP 502")
+    with pytest.raises(ProviderError):
+        R.run(_cfg(build, mode="batch"), Ambiguous())
+    (b,) = json.loads((_run_dir(build) / R.BATCH_SIDECAR).read_text())["batches"]
+    assert b["batch_id"] is None and "HTTP 502" in b["submit_error"]
+    p = FakeProvider()
+    with pytest.raises(SystemExit, match="never got an id"):
+        R.run(_cfg(build, mode="batch"), p)
+    assert p.submitted == []
 
 
 def test_dry_run_checks_settings(build):

@@ -91,6 +91,11 @@ def no_calls(model=GPT):
 
 
 def _raw(run_dir):
+    """The raw records of model replies (not the batch create / status bodies)."""
+    return [r for r in _raw_all(run_dir) if r.get("kind") not in ("batch_submit", "batch_status")]
+
+
+def _raw_all(run_dir):
     return R.read_archive(run_dir / R.RAW_RESPONSES)
 
 
@@ -245,18 +250,68 @@ def test_unparsed_reply_is_not_resent_and_reparse_recovers_it(build, monkeypatch
     assert R.run(_cfg(build, mode="sync"), no_calls())["n_todo"] == 0
 
 
-def test_a_truly_empty_reply_is_still_retried(build):
+def test_a_reply_with_no_text_is_kept_listed_and_resent_only_on_request(build, capsys):
+    """A paid reply with no answer text (OpenAI `length` with no content) is
+    answered-with-no-text: listed, never re-sent unless --retry-empty."""
     p = openai_sync(lambda i, req: chat_body(text="", finish="length"))
     s = R.run(_cfg(build, mode="sync", limit=2), p)
     run_dir = _run_dir(build, GPT)
     recs = _resp(run_dir)
-    assert s["answered"] == 0 and s["answered_unparsed"] == 0
-    assert all(not r["unparsed"] and r["error"] == PV.NO_TEXT for r in recs)
+    assert s["answered"] == 2 and s["answered_no_text"] == 2 and s["answered_unparsed"] == 0
+    assert all(not r["unparsed"] and r["no_text"] and r["error"] == PV.NO_TEXT for r in recs)
     assert len(_raw(run_dir)) == 2                                    # kept all the same
+    out = capsys.readouterr().out
+    assert "2 origin(s) were ANSWERED with no answer text" in out and "--retry-empty" in out
+    assert all(r["custom_id"] in out for r in recs)                    # listed by id
     p2 = openai_sync(lambda i, req: chat_body())
-    s2 = R.run(_cfg(build, mode="sync", limit=2), p2)
-    assert len(p2.calls) == 2 and s2["answered"] == 2
-    assert {r["custom_id"] for r in _resp(run_dir)[2:]} == {r["custom_id"] for r in recs}
+    s2 = R.run(_cfg(build, mode="sync", limit=2), p2)                 # NOT re-sent by default
+    assert {r["custom_id"] for r in _resp(run_dir)[2:4]}.isdisjoint({r["custom_id"] for r in recs})
+    _df, rep = build_forecast(run_dir, build[0], TAG, build[3])
+    assert rep["origins_dropped"]["answered_no_text"] == 2
+    assert {d["custom_id"] for d in rep["answered_no_text"]} == {r["custom_id"] for r in recs}
+    assert all(d["stop_reason"] == "length" for d in rep["answered_no_text"])
+    assert "answered with no answer text" in capsys.readouterr().out
+    # --retry-empty: sent again, and then answered
+    n_before = len(_resp(run_dir))
+    p3 = openai_sync(lambda i, req: chat_body())
+    s3 = R.run(_cfg(build, mode="sync", limit=2, retry_empty=True), p3)
+    assert len(p3.calls) == 2 and s3["answered_no_text"] == 0
+    assert {r["custom_id"] for r in _resp(run_dir)[n_before:]} == {r["custom_id"] for r in recs}
+    del s2
+
+
+def test_anthropic_max_tokens_thinking_only_is_not_resent_by_batch(build):
+    def thinking_only(cid):
+        line = _msg_line(cid)
+        msg = line["result"]["message"]
+        msg["content"], msg["stop_reason"] = [{"type": "thinking", "thinking": "long"}], "max_tokens"
+        msg["usage"]["output_tokens"] = 64000
+        return line
+    wire = AnthropicBatchWire(make_line=thinking_only)
+    n = _n_origins(build)
+    s = R.run(_cfg(build, mode="batch"), wire.provider)
+    run_dir = _run_dir(build, CLAUDE)
+    assert s["answered_no_text"] == n and _batch_entry(run_dir)["n_no_text"] == n
+    R.run(_cfg(build, mode="batch"), wire.provider)
+    assert len(wire.submits) == 1                                      # not resubmitted
+    assert summarize_cost(_resp(run_dir), CLAUDE)["tokens"]["output_tokens"] == 64000 * n
+    R.run(_cfg(build, mode="batch", retry_empty=True), wire.provider)  # only on request
+    assert len(wire.submits) == 2 and sorted(wire.submits[1]) == sorted(wire.submits[0])
+
+
+def test_an_old_no_text_record_is_not_resent_and_the_summary_says_so(build, capsys):
+    p = openai_sync(lambda i, req: chat_body(text="", finish="length"))
+    R.run(_cfg(build, mode="sync", limit=2), p)
+    run_dir = _run_dir(build, GPT)
+    old = [{k: v for k, v in r.items() if k != "no_text"} for r in _resp(run_dir)]
+    (run_dir / R.RESPONSES).write_text("".join(json.dumps(r) + "\n" for r in old))
+    capsys.readouterr()
+    s = R.run(_cfg(build, mode="sync", limit=0), no_calls())
+    assert s["already_done"] == 2 and s["answered_no_text_legacy"] == 2
+    assert "records written before answered-with-no-text was recorded" in capsys.readouterr().out
+    _df, rep = build_forecast(run_dir, build[0], TAG, build[3])
+    assert all(d["legacy_record"] for d in rep["answered_no_text"])
+    assert R.successful(_resp(run_dir), retry_empty=True) == {}
 
 
 def test_resend_unparsed_releases_after_inspection(build):
@@ -671,9 +726,11 @@ def test_every_record_is_flushed_and_fsynced(build, monkeypatch):
     n = _n_origins(build)
     names = [name for name, _pos in synced]
     assert names.count("batch_output__msgbatch_1.jsonl.part") == 1
-    assert names.count(R.RESPONSES) == n and names.count(R.RAW_RESPONSES) == n
+    # n replies, plus the batch-create response and the final status object
+    assert names.count(R.RESPONSES) == n and names.count(R.RAW_RESPONSES) == n + 2
     assert names.count(R.BATCH_SIDECAR + ".tmp") >= 3                  # marker, id, output, collected
-    assert names.index("batch_output__msgbatch_1.jsonl.part") < names.index(R.RAW_RESPONSES)
+    part = names.index("batch_output__msgbatch_1.jsonl.part")
+    assert sum(i > part for i, x in enumerate(names) if x == R.RAW_RESPONSES) == n  # saved, then parsed
 
 
 def test_append_after_a_torn_last_line_starts_a_new_line(tmp_path):
@@ -796,11 +853,27 @@ def test_credential_header_names_and_url_redaction():
     assert PV.redact_url("https://u:pw@h.example/v1?api_key=abc&x=1") == \
         f"https://{PV.REDACTED}@h.example/v1?api_key={PV.REDACTED}&x={PV.REDACTED}"
     assert PV.redact_url("https://api.openai.com/v1") == "https://api.openai.com/v1"
+    # every --header value is a secret (when unsure: secret) except the few that
+    # never are, like the Portkey provider slug; values too short to scrub are not
     p = PV.OpenAIProvider(model=GPT, api_key="sk-abcdefgh", extra_headers={
-        "x-portkey-api-key": "short", "x-trace": "not-a-credential-value"})
-    assert p.secrets() == ["sk-abcdefgh"]            # short values / other headers: not scrubbed
-    assert p.scrub('{"a": "sk-abcdefgh short not-a-credential-value"}') == \
-        '{"a": "[REDACTED] short not-a-credential-value"}'
+        "x-portkey-api-key": "short", "x-trace": "maybe-a-credential-value",
+        "x-portkey-provider": "anthropic-slug"})
+    assert p.secrets() == ["maybe-a-credential-value", "sk-abcdefgh"]
+    assert p.scrub('{"a": "sk-abcdefgh short maybe-a-credential-value anthropic-slug"}') == \
+        '{"a": "[REDACTED] short [REDACTED] anthropic-slug"}'
+    # base URL: userinfo and credential-NAMED query values are secrets; any
+    # other query value (api-version) is not, so saved output stays verbatim
+    u = PV.OpenAIProvider(model=GPT, api_key="sk-abcdefgh", base_url=(
+        "https://user-name-1:pw-URL-secret-9@gw.example/v1?api-version=2024-10-21"
+        "&deployment=my-deployment-name&api_key=qk-QUERY-secret-1&sig=SIGNATURE-value-77"
+        "&access_token=AT-token-value-55"))
+    sec = u.secrets()
+    for v in ("pw-URL-secret-9", "user-name-1", "qk-QUERY-secret-1", "SIGNATURE-value-77",
+              "AT-token-value-55"):
+        assert v in sec, v
+    assert "2024-10-21" not in sec and "my-deployment-name" not in sec
+    body = '{"api-version": "2024-10-21", "model": "my-deployment-name"}'
+    assert u.scrub(body) == body and u._scrub_bytes(body.encode()) == body.encode()
     d = PV.AnthropicProvider(model=CLAUDE, api_key="sk-abcdefgh",
                              extra_headers={"x-portkey-api-key": "pk-12345678"}).describe()
     assert "sk-abcdefgh" not in json.dumps(d) and "pk-12345678" not in json.dumps(d)
@@ -828,8 +901,9 @@ def test_header_env_value_is_sent_but_never_recorded(build, monkeypatch, capsys)
 
     p = openai_sync(echo, api_key=None, header_env=HEADER_ENV, base_url="https://gw.example/v1",
                     extra_headers=["x-trace-label: visible-label-value"])
-    # every --header-env value is a secret, whatever its header is called
-    assert set(ENV.values()) <= set(p.secrets()) and "visible-label-value" not in p.secrets()
+    # every --header-env value is a secret, whatever its header is called (and
+    # so is a --header value whose header is not known to be harmless)
+    assert set(ENV.values()) <= set(p.secrets()) and "visible-label-value" in p.secrets()
     d = p.describe()
     assert d["extra_header_names"] == ["x-portkey-api-key", "x-route", "x-trace-label"]
     assert d["header_env"] == {"x-portkey-api-key": "PORTKEY_API_KEY", "x-route": "GATEWAY_ROUTE"}
@@ -870,15 +944,14 @@ def test_header_env_errors_are_clear_and_never_echo_a_value(build, monkeypatch, 
     env_flag = ["--header-env", "x-portkey-api-key=PORTKEY_API_KEY"]
     run_dir = _run_dir(build, GPT)
 
-    # the variable is unset: a clear error before anything is sent or written ...
-    for mode in ("sync", "batch"):
-        assert main(base + env_flag + ["--mode", mode]) == 2
+    # the variable is unset: a clear error before anything is sent or written --
+    # a dry run included (it writes the run's settings, which name the variable)
+    for extra in (["--mode", "sync"], ["--mode", "batch"], ["--dry-run"], ["--limit", "0"]):
+        assert main(base + env_flag + extra) == 2
         err = capsys.readouterr().err
-        assert "environment variable PORTKEY_API_KEY is not set" in err and "Traceback" not in err
-    assert not (run_dir / R.RESPONSES).exists() and not (run_dir / R.BATCH_SIDECAR).exists()
-    # ... but a dry run, which sends nothing, does not need it
-    assert main(base + env_flag + ["--dry-run"]) == 0
-    capsys.readouterr()
+        assert "'x-portkey-api-key'" in err and "is not set" in err and "Traceback" not in err
+        assert "PORTKEY_API_KEY" not in err                 # what follows '=' is never repeated
+    assert not run_dir.exists()
 
     # the credential itself typed where the variable NAME belongs: refused, not echoed
     typo = "pk-live-TYPED-BY-MISTAKE-77"
@@ -894,9 +967,12 @@ def test_header_env_errors_are_clear_and_never_echo_a_value(build, monkeypatch, 
     assert "both --header and --header-env" in capsys.readouterr().err
     # a value too short to redact is refused rather than risk recording it
     monkeypatch.setenv("PORTKEY_API_KEY", "abc12")
-    with pytest.raises(PV.ProviderError, match="shorter than 8") as ei:
-        PV.OpenAIProvider(model=GPT, header_env=env_flag[1:]).check_credentials()
+    with pytest.raises(ValueError, match="shorter than 8") as ei:
+        PV.OpenAIProvider(model=GPT, header_env=env_flag[1:])
     assert "abc12" not in str(ei.value)
+    monkeypatch.setenv("PORTKEY_API_KEY", ENV["PORTKEY_API_KEY"])
+    assert main(base + env_flag + ["--dry-run"]) == 0       # set: a dry run works
+    capsys.readouterr()
 
     # --header still works, with a pointer to the safer flag (the name only)
     literal = "pk-ON-THE-COMMAND-LINE-55"
@@ -905,6 +981,43 @@ def test_header_env_errors_are_clear_and_never_echo_a_value(build, monkeypatch, 
     assert "--header-env" in io.err and "x-portkey-api-key" in io.err
     assert literal not in io.out + io.err
     assert all(literal.encode() not in f.read_bytes() for f in run_dir.iterdir() if f.is_file())
+
+
+# A credential made only of [A-Za-z0-9_] looks exactly like a variable name.
+SENTINEL = "SentinelKey_9f8e7d6c5b4a3210_ZYXW"
+
+
+@pytest.mark.parametrize("model", [GPT, CLAUDE])
+def test_a_credential_typed_as_the_header_env_value_never_reaches_disk_or_output(
+        build, monkeypatch, capsys, model):
+    from proforma20q.cli import main
+    pdir, _tup, _s, sp, tmp = build
+    monkeypatch.delenv(SENTINEL, raising=False)
+    monkeypatch.setenv("PORTKEY_API_KEY", ENV["PORTKEY_API_KEY"])
+    base = ["llm", "run", "--model", model, "--sample", str(sp), "--processed", str(pdir),
+            "--tag", TAG, "--out", str(tmp / "runs"), "--base-url", "https://gw.example/v1"]
+    forms = (f"x-portkey-api-key={SENTINEL}",        # the key where the variable name belongs
+             f"x-portkey-api-key: {SENTINEL}",       # --header syntax given to --header-env
+             SENTINEL,                               # the bare key
+             f"{SENTINEL[:6]}:{SENTINEL}=PORTKEY_API_KEY")   # garbage before the '='
+    for form in forms:
+        for extra in (["--dry-run"], ["--limit", "0"], ["--mode", "sync"], ["--mode", "batch"],
+                      ["--mode", "batch", "--no-wait"]):
+            rc = main(base + ["--header-env", form] + extra)
+            io = capsys.readouterr()
+            assert rc == 2, (form, extra)
+            assert SENTINEL not in io.out and SENTINEL not in io.err, (form, extra)
+            assert "--header-env" in io.err and "ERROR" in io.err
+    files = [f for f in (tmp / "runs").rglob("*") if f.is_file()] if (tmp / "runs").exists() else []
+    for f in files:
+        assert SENTINEL.encode() not in f.read_bytes(), f.name
+    # a key in the variable-name position that happens to be SET is no longer a
+    # name: it is never recorded either way (it IS sent, as asked)
+    monkeypatch.setenv(SENTINEL, "pk-value-of-the-odd-variable")
+    p = PV.make_provider(None, model, header_env=[f"x-portkey-api-key={SENTINEL}"],
+                         base_url="https://gw.example")
+    assert p.describe()["header_env"] == {"x-portkey-api-key": SENTINEL}  # confirmed set: a name
+    assert "pk-value-of-the-odd-variable" in p.secrets()
 
 
 def test_cli_header_env_reaches_the_request(monkeypatch):
@@ -1003,59 +1116,39 @@ def test_stream_content_the_accumulator_does_not_know_is_unparsed_not_empty(tmp_
     assert ei.value.raw_id == "rid-3" and seen[0]["outcome"] == "failed"
 
 
-class _Stream:
-    def __init__(self, msg=None, exc=None):
-        self.msg, self.exc = msg, exc
-        self.current_message_snapshot = {"content": [{"type": "text", "text": "Q1: par"}]}
+def test_keyed_sync_archives_the_event_stream_and_flags_unknown_deltas(tmp_path):
+    """With an API key the sync path is the plain-HTTP stream too (the SDK's
+    rebuilt message is no longer what is archived): the events are kept
+    verbatim, an unknown delta is flagged, and a thinking-only max_tokens
+    reply is answered-with-no-text, not re-sent."""
+    raw_archive = A.RawArchive(tmp_path / R.RAW_RESPONSES, {"provider": "anthropic", "model": CLAUDE})
+    body = _sse(_events({"type": "citations_delta_v9", "x": 1}))
 
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        return False
-
-    def get_final_message(self):
-        if self.exc:
-            raise self.exc
-        return self.msg
-
-
-class _SDK:
-    def __init__(self, **kw):
-        outer = self
-
-        class _Messages:
-            def stream(self, **params):
-                return _Stream(**kw)
-        self.messages = _Messages()
-        del outer
-
-
-def test_sdk_message_is_archived_before_parsing_and_errors_keep_their_body(monkeypatch):
-    msg = {"id": "msg_1", "content": [{"type": "text", "text": "Q1: a=1"},
-                                      {"type": "brand_new_block", "payload": [1, 2]}],
-           "stop_reason": "end_turn", "usage": {"input_tokens": 3, "output_tokens": 4}}
-    seen = []
-    p = PV.AnthropicProvider(model=CLAUDE, api_key="k", sdk_client=_SDK(msg=msg))
-    p.raw_sink = lambda cid, raw, **kw: seen.append((cid, raw, kw)) or "rid"
-    monkeypatch.setattr(PV.AnthropicProvider, "parse_message", classmethod(
-        lambda cls, cid, m: (_ for _ in ()).throw(ValueError("boom"))))
-    c = p.complete("S", "U", "cid")
-    assert seen == [("cid", msg, {"http_status": 200, "via": "sdk"})]   # verbatim, before the parse
-    assert c.unparsed and c.raw_id == "rid" and "ValueError: boom" in c.error
-
-    class APIStatusError(Exception):
-        status_code = 529
-        body = {"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}
-    seen.clear()
-    p = PV.AnthropicProvider(model=CLAUDE, api_key="k", sdk_client=_SDK(exc=APIStatusError("busy")))
-    p.raw_sink = lambda cid, raw, **kw: seen.append((cid, raw, kw)) or "rid-e"
-    with pytest.raises(APIStatusError) as ei:
-        p.complete("S", "U", "cid")
-    cid, raw, kw = seen[0]
-    assert raw == APIStatusError.body and kw["http_status"] == 529 and kw["outcome"] == "failed"
-    assert kw["partial_message"] == {"content": [{"type": "text", "text": "Q1: par"}]}
-    assert ei.value.raw_id == "rid-e"
+    def handler(req):
+        assert req.headers["x-api-key"] == "sk-test-key-0001"
+        return httpx.Response(200, content=body.encode("utf-8"),
+                              headers={"content-type": "text/event-stream"})
+    p = PV.AnthropicProvider(model=CLAUDE, api_key="sk-test-key-0001", http_client=_client(handler))
+    p.raw_sink = raw_archive.write
+    c = p.complete("S", "U", "cid1")
+    assert c.unparsed and c.usage["output_tokens"] == 9
+    (rec,) = _raw(tmp_path)
+    assert rec["via"] == "http-sse" and "\n".join(A.unpack_lines(rec["sse_gzip_b64"])) + "\n" == \
+        body.replace("\r\n", "\n")
+    thinking_only = [
+        {"type": "message_start", "message": {"id": "m", "role": "assistant", "content": [],
+                                              "usage": {"input_tokens": 7, "output_tokens": 1}}},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking",
+                                                                      "thinking": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta",
+                                                              "thinking": "long"}},
+        {"type": "message_delta", "delta": {"stop_reason": "max_tokens"},
+         "usage": {"output_tokens": 64000}}]
+    body = _sse(thinking_only)
+    c = p.complete("S", "U", "cid2")
+    assert c.no_text and not c.unparsed and c.usage["output_tokens"] == 64000
+    assert R.answered({"completion": None, "error": c.error, "no_text": c.no_text,
+                       "stop_reason": c.stop_reason})
 
 
 # ---------------------------------------------------------------------------

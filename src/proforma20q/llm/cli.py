@@ -121,7 +121,12 @@ def cmd_run(args) -> int:
                     present_in_q0=not args.any_history, expect_fingerprint=args.expect_fingerprint,
                     mode=args.mode, limit=args.limit, concurrency=args.concurrency,
                     dry_run=args.dry_run, overwrite=args.overwrite,
-                    log_prompts=not args.no_log_prompts, wait=not args.no_wait)
+                    log_prompts=not args.no_log_prompts, wait=not args.no_wait,
+                    retry_empty=args.retry_empty, break_lock=args.break_lock,
+                    adopt_batch=args.adopt_batch,
+                    clear_unsubmitted_batch=args.clear_unsubmitted_batch,
+                    resubmit_failed_batch=tuple(args.resubmit_failed_batch or ()),
+                    max_batch_requests=args.max_batch_requests)
     try:
         run(cfg, provider)
     except FileNotFoundError as e:
@@ -129,6 +134,11 @@ def cmd_run(args) -> int:
         return 2
     except ProviderError as e:
         print(f"ERROR: {e}", file=sys.stderr)
+        if getattr(e, "batch_maybe_created", None):
+            print("  The provider MAY have accepted that batch: it is recorded in batch.json as a "
+                  "submission without an id,\n  and the next run stops until --adopt-batch or "
+                  "--clear-unsubmitted-batch says what it is (see above).", file=sys.stderr)
+            return 2
         print("  Nothing was billed for the request that failed; rerun the same command once "
               "fixed (answered origins are kept;\n  a batch already submitted stays recorded in "
               "batch.json and is collected, not resubmitted).", file=sys.stderr)
@@ -156,7 +166,8 @@ def cmd_reparse(args) -> int:
         print(f"{run_dir} has no {RAW_RESPONSES} (a run made before raw payloads were "
               "archived): nothing to re-extract.")
         return 0
-    out = reparse(run_dir, everything=args.all, resend_unparsed=args.resend_unparsed)
+    out = reparse(run_dir, everything=args.all, resend_unparsed=args.resend_unparsed,
+                  break_lock=args.break_lock)
     return 1 if out["still_unparsed"] else 0
 
 
@@ -264,6 +275,10 @@ def _print_cost(c: dict) -> None:
                else f"batch calls x{c['batch_discount']}, sync calls at list")
         print(f"  cost: ${c['cost_usd']:.2f} at {c['pricing']} rates ({how})"
               + (f"; ${c['cost_per_call_usd']:.4f}/call" if c["cost_per_call_usd"] else ""))
+    if c.get("answered_without_usage"):
+        print(f"  WARNING: {c['answered_without_usage']:,} answered call(s) have no recorded usage: "
+              "their cost is NOT in the total above\n  (the replies are in raw_responses.jsonl; "
+              "`llm reparse` may recover the usage once the parser reads them)")
     if c.get("near_max_tokens_calls"):
         print(f"  WARNING: {c['near_max_tokens_calls']} call(s) used >= 94% of max_tokens "
               "(possible truncation)")
@@ -354,7 +369,32 @@ def add_llm_parser(sub) -> None:
                    help="refuse to run unless the sample hashes to this (>= 8 hex chars)")
     r.add_argument("--limit", type=int, default=None, help="send at most N new origins this time")
     r.add_argument("--poll-secs", type=float, default=60.0)
-    r.add_argument("--no-wait", action="store_true", help="batch: submit and exit; rerun to collect")
+    r.add_argument("--no-wait", action="store_true",
+                   help="batch: submit and exit; a rerun with --no-wait checks each pending batch "
+                        "ONCE and collects it if it has ended, else prints its status and exits 0")
+    r.add_argument("--retry-empty", action="store_true",
+                   help="also re-send origins the provider ANSWERED with no answer text (e.g. "
+                        "max_tokens spent on reasoning); by default they are kept and not re-sent "
+                        "(they were paid for; sending them again is billed again)")
+    r.add_argument("--max-batch-requests", type=int, default=None, metavar="N",
+                   help="batch: split the submission into batches of at most N requests "
+                        "(default: one batch). Every batch is recorded in batch.json before the "
+                        "next is sent; an interrupted submission never resubmits an accepted one")
+    r.add_argument("--adopt-batch", default=None, metavar="BATCH_ID",
+                   help="batch: a submission was sent but its id never saved (the run stops and "
+                        "says so). After finding it in the provider's batch list, pass its id: it "
+                        "is then polled and collected instead of resubmitted")
+    r.add_argument("--clear-unsubmitted-batch", action="store_true",
+                   help="batch: give up a submission that never got an id, after checking the "
+                        "provider's batch list that it does NOT exist; its origins are submitted "
+                        "again (billed again if it did exist). The entry is kept, marked cleared")
+    r.add_argument("--resubmit-failed-batch", action="append", default=None, metavar="BATCH_ID",
+                   help="batch: release a batch that yielded no (attributable) result -- e.g. "
+                        "reported failed/expired/cancelled -- so its origins without an answer are "
+                        "submitted (and billed) again. Repeatable. Never done automatically")
+    r.add_argument("--break-lock", action="store_true",
+                   help="take over this run directory's run.lock left by a process that is no "
+                        "longer running (the lock's contents are printed). Never automatic")
     r.add_argument("--dry-run", action="store_true",
                    help="build every prompt and one example request; no network, no key needed")
     r.add_argument("--overwrite", action="store_true",
@@ -401,4 +441,6 @@ def add_llm_parser(sub) -> None:
     rp.add_argument("--resend-unparsed", action="store_true",
                     help="after inspecting the raw payloads: release origins the parser still "
                          "cannot read, so the next run sends them again (they are billed again)")
+    rp.add_argument("--break-lock", action="store_true",
+                    help="take over this run directory's run.lock left by a killed process")
     rp.set_defaults(func=cmd_reparse)
