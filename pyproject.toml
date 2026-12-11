@@ -26,8 +26,9 @@ classifiers = [
 # Runtime deps are kept deliberately loose so the scoring/baseline path installs
 # on any modern scientific-Python stack -- upper bounds only at the next major,
 # matching the companion repo's convention (the suite passes under both pandas 2
-# and pandas 3). For a BIT-EXACT canonical rebuild (whose md5s match the
-# published checksums) install the pinned lockfile instead:
+# and pandas 3). To get the same library versions the canonical build used
+# (file md5 equality is not achievable either way; see docs/reproducing.md),
+# install the pinned lockfile instead:
 #     pip install -r requirements-lock.txt
 # See docs/reproducing.md, "Reproducing the canonical build".
 dependencies = [
@@ -44,7 +45,8 @@ dependencies = [
 [project.optional-dependencies]
 # The WRDS client is only needed for `proforma20q download` / `build`. Scoring a
 # forecast file and running the baselines never touch it.
-wrds = ["wrds"]
+# `huggingface_hub`: the default `build` fetches gated files, so it is needed too.
+wrds = ["wrds", "huggingface_hub>=0.23"]
 # The Hugging Face client is only needed to fetch the gated Compustat-derived
 # artifacts (`build --reg-stats canonical`, `report-drift`, and
 # scripts/download_artifacts.py). `validate` and `evaluate` against examples/

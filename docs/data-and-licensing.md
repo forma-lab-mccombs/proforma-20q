@@ -136,10 +136,13 @@ Table 1 (Panel A = squared-error track, Panel B = absolute-error track):
 | `coverage_by_horizon.csv` | 3.3 KB | `49850752…` | the **per-horizon calibration series** behind the paper's coverage claim — horizons 1–20 plus a pooled row, with `mean_pit`, `z2_mixture`, `crps_mixture` and central-interval coverage at nominal 50/80/90/95% for the canonical Forma 5-seed Gaussian mixture. |
 
 To score on the Full sample you need only the mask and its row index —
-download them once and pass the paths to `evaluate`:
+download them once and pass the paths to `evaluate`. `--out` defaults to
+`data/artifacts`; it is spelled out here and in the README so the paths you
+pass to `evaluate` match:
 
 ```bash
-python scripts/download_artifacts.py --only full_sample_mask_bits.npy full_sample_grid_rows.parquet
+python scripts/download_artifacts.py --out data/artifacts \
+    --only full_sample_mask_bits.npy full_sample_grid_rows.parquet
 ```
 
 > **Joining these files to your own build:** `origin`/`quarter` in the forecasts

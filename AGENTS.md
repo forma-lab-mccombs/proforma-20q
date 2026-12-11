@@ -59,7 +59,9 @@ them.
   `_connect_once` is internal (no public equivalent exists yet). It makes one
   attempt and raises on failure with wrds 3.4.0, as pinned in
   `requirements-lock.txt`; install from the lockfile. With a `wrds` version
-  that lacks the single-attempt method it prints a warning and falls back to
+  that lacks the single-attempt method, `_connect_once` (and so `download()`
+  without `connection=`, and the CLI) refuses to connect and raises
+  `WrdsSingleAttemptError`; the CLI exits 1. There is no fallback to
   `db.connect()`, which can prompt and connect again. Do **not**
   write your own per-year loop that calls `download()` without `connection=` —
   that is 55 separate authentications.

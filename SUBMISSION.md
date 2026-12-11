@@ -195,6 +195,43 @@ A ready-made **synthetic** example lives in [`examples/`](examples/)
 (`example_forecast.parquet` + a matching `example_truth.parquet`); regenerate it
 with `python examples/make_example.py`.
 
+### Try the whole loop offline
+
+No WRDS or Hugging Face account is needed. `example_truth.parquet` holds 25
+synthetic firms at 8 origins (2010Q1 to 2011Q4), with the targets `niq`,
+`revtq`, `atq` and `ltq`, each as `{target}_level_0` and `{target}_t1` to
+`{target}_t20`. This forecast predicts no change from `level_0`:
+
+```python
+import pandas as pd
+from proforma20q.schema import write_forecast
+
+truth = pd.read_parquet("examples/example_truth.parquet")
+targets = [c[: -len("_level_0")] for c in truth.columns if c.endswith("_level_0")]
+blocks = [
+    pd.DataFrame({
+        "firm": truth["firm"],
+        "target": t,
+        "origin": truth["origin"],
+        "horizon": h,
+        "prediction": truth[f"{t}_level_0"],     # zero predicted change
+    })
+    for t in targets
+    for h in range(1, 21)
+]
+write_forecast(pd.concat(blocks, ignore_index=True), "zero_change.parquet")
+```
+
+```bash
+proforma20q validate zero_change.parquet
+proforma20q evaluate zero_change.parquet --truth examples/example_truth.parquet
+```
+
+Run both from the repository root. `validate` prints `OK` (16,000 rows) and
+`evaluate` scores all 16,000 cells; the R² is far below zero because the
+synthetic truth drifts upward with the horizon. The same steps work on your own
+build, with `data/processed/tabular_test__<suffix>.parquet` as the truth.
+
 ## What the evaluator reports
 
 Per aggregation level (`global` / `by_target` / `by_horizon` /
@@ -316,7 +353,8 @@ To submit:
    ```
 3. **Open a pull request with the leaderboard-submission template**
    ([`.github/PULL_REQUEST_TEMPLATE/leaderboard-submission.md`](.github/PULL_REQUEST_TEMPLATE/leaderboard-submission.md)).
-   GitHub applies it when the compare URL carries `template=`:
+   Fork the repository, push your branch to your fork, then open this URL
+   (GitHub applies the template when the compare URL carries `template=`):
 
    ```
    https://github.com/forma-lab-mccombs/proforma-20q/compare/main...<your-user>:<your-branch>?quick_pull=1&template=leaderboard-submission.md

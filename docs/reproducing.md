@@ -30,6 +30,23 @@ quick end-to-end pipeline check, run just the fast two:
 proforma20q baselines --which naive,fade
 ```
 
+**Always pass `--which`.** `proforma20q baselines` with no `--which` runs all
+four, `linear` (7–14 h) included.
+
+**Where the files go, and how `evaluate` finds them.** Each baseline writes
+`<name>__predictions.parquet` (`naive`, `fade`, `elasticnet`, `linear`) into
+`--out`, which defaults to `results/forecasts`. `evaluate --against baselines`
+looks for those four names in `--baseline-dir` (same default), adds the ones it
+finds to the comparison and prints which it found and which it did not; with
+none found it says so and scores your file alone. Pass a different directory
+with `--baseline-dir` if you wrote the baselines elsewhere. Because `evaluate`
+scores on the common sample of every file it is given, a baseline that covers
+fewer cells than your model (for example a partial run) shrinks the sample for
+all of them. `evaluate` takes several forecast files at once
+(`evaluate a.parquet b.parquet --against baselines`), each named by its file
+stem, and `--allow-missing` scores the files that can be read and skips the
+rest with a warning instead of exiting 2.
+
 **The Forma model is not included** — it is released separately.
 
 ## Camera-ready and paper-submission builds

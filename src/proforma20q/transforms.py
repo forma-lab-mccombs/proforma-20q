@@ -2,8 +2,8 @@
 research repo's ``src/data/transforms.py``.
 
 The benchmark works in a *regularized target space*: every statement item is
-scaled by a firm-size proxy, passed through ``asinh``, z-scored per item, and
-clamped. Both the ground-truth artifact and every submitted forecast live in
+scaled by a firm-size proxy, passed through ``asinh``, z-scored per item and origin
+quarter, and clamped. Both the ground-truth artifact and every submitted forecast live in
 this space, so metrics are unit-free and comparable across the 78 items. See
 ``build.py`` for how mu / sigma / k are estimated.
 

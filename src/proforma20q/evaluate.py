@@ -448,7 +448,11 @@ def evaluate_forecasts(
                 cache = build_residual(normalize_columns(obj), grid)
         except Exception as e:  # noqa: BLE001
             where = f" [{obj}]" if isinstance(obj, (str, Path)) else ""
-            failed.append(f"{name}{where} ({type(e).__name__}: {e})")
+            if isinstance(e, OSError) and not isinstance(e, FileNotFoundError):
+                # A text file, a truncated download, an HTML error page ...
+                failed.append(f"{name}{where} (not a readable parquet file: {e})")
+            else:
+                failed.append(f"{name}{where} ({type(e).__name__}: {e})")
             continue
         residuals[name] = cache
         sources[name] = str(obj) if isinstance(obj, (str, Path)) else None
