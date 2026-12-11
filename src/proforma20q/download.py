@@ -5,9 +5,10 @@ Produces ``compustat_fundq.parquet`` -- Compustat Fundamentals Quarterly
 (``comp.fundq``) with SIC/NAICS industry codes from ``comp.co_industry``,
 financial firms (SIC 6000-6999) excluded.
 
-There is no CRSP dependency. Up to R13 the panel was also merged with the
-CRSP-Compustat link table and linked firms were trimmed to their link windows
-(written as ``compustat_with_permno.parquet``). R14 drops that trim (Forma
+There is no CRSP dependency. Before the camera-ready build the panel was also
+merged with the CRSP-Compustat link table and linked firms were trimmed to their
+link windows (written as ``compustat_with_permno.parquet``). The camera-ready
+build drops that trim (Forma
 research repo #286): it removed ~15% of the pull for reasons unrelated to
 Compustat data quality, and nothing downstream read the CRSP columns.
 
@@ -42,7 +43,7 @@ _IDENTIFIER = re.compile(r"[a-z_][a-z0-9_]*\Z")
 # Canonical Compustat query filters (configs/task.yaml -> universe).
 _COMPUSTAT_FILTERS = {"indfmt": "INDL", "datafmt": "STD", "consol": "C", "popsrc": "D"}
 
-# The raw panel's file name. The pre-R14 name belongs to the CRSP-link-trimmed
+# The raw panel's file name. The pre-camera-ready name belongs to the CRSP-link-trimmed
 # panel; `build` refuses that panel (it carries `permno`), so the two can never
 # be mistaken for one another.
 RAW_PANEL_NAME = "compustat_fundq.parquet"

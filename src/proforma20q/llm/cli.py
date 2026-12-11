@@ -25,9 +25,9 @@ def _sample_default(processed: str, tag: str | None) -> Path:
 
 def cmd_sample(args) -> int:
     from .sample import (
-        PAPER_R13_SAMPLE_FINGERPRINT,
-        R14_NOISE_FINGERPRINT,
-        R14_SAMPLE_FINGERPRINT,
+        CAMERA_READY_NOISE_FINGERPRINT,
+        CAMERA_READY_SAMPLE_FINGERPRINT,
+        SUBMISSION_SAMPLE_FINGERPRINT,
         check_fingerprint,
         draw_llm_sample,
         write_sample,
@@ -51,15 +51,18 @@ def cmd_sample(args) -> int:
     print(f"  fingerprint {s.noise_fingerprint}")
     default_design = (args.n_firms, args.seed, args.noise_n) == (133, 20260615, 200)
     if default_design:
-        if s.fingerprint == R14_SAMPLE_FINGERPRINT and s.noise_fingerprint == R14_NOISE_FINGERPRINT:
-            print(f"MATCH: this is the pinned R14 LLM sample ({R14_SAMPLE_FINGERPRINT}).")
+        if (s.fingerprint == CAMERA_READY_SAMPLE_FINGERPRINT
+                and s.noise_fingerprint == CAMERA_READY_NOISE_FINGERPRINT):
+            print("MATCH: this is the pinned camera-ready LLM sample "
+                  f"({CAMERA_READY_SAMPLE_FINGERPRINT}).")
         else:
-            print(f"MISMATCH: the pinned R14 LLM sample is {R14_SAMPLE_FINGERPRINT} "
-                  f"(noise {R14_NOISE_FINGERPRINT}). Expected on a different Compustat vintage "
-                  "or a non-canonical build; runs on this sample are not comparable to runs on "
-                  "the pinned one.")
-    print(f"(The paper's LLM column used a different, R13-drawn sample, "
-          f"{PAPER_R13_SAMPLE_FINGERPRINT}; it cannot be regenerated from an R14 build.)")
+            print("MISMATCH: the pinned camera-ready LLM sample is "
+                  f"{CAMERA_READY_SAMPLE_FINGERPRINT} (noise {CAMERA_READY_NOISE_FINGERPRINT}). "
+                  "Expected on a different Compustat vintage or a non-canonical build; runs on "
+                  "this sample are not comparable to runs on the pinned one.")
+    print("(The paper's LLM column used a different sample, drawn on the submission build, "
+          f"{SUBMISSION_SAMPLE_FINGERPRINT}; it cannot be regenerated from a camera-ready "
+          "build.)")
     print("The sample files hold Compustat-derived firm identifiers: keep them out of git.")
     if args.expect_fingerprint and not check_fingerprint(s.fingerprint, args.expect_fingerprint):
         print(f"ERROR: fingerprint {s.fingerprint} != --expect-fingerprint "

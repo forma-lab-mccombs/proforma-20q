@@ -113,7 +113,7 @@ def cmd_build(args) -> int:
         from .gated import GatedArtifactError
         # `--tag` names the OUTPUT dataset; the canonical statistics are a fixed
         # published artifact. Only look for a tag-specific one if it exists,
-        # otherwise pin the published R14 set -- building a differently-tagged
+        # otherwise pin the published camera-ready set -- building a differently-tagged
         # dataset in the published target space is a legitimate thing to want.
         # The statistics are Compustat-derived and therefore gated rather than
         # bundled; this downloads and md5-verifies them on first use.
@@ -386,10 +386,10 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--wrds-user", default=None, help="download raw first if not present")
     b.add_argument("--raw", default="data/raw/compustat_fundq.parquet")
     b.add_argument("--out", default="data/processed")
-    b.add_argument("--tag", default=None, help="dataset tag (default: canonical R14 tag)")
+    b.add_argument("--tag", default=None, help="dataset tag (default: canonical camera-ready tag)")
     b.add_argument("--reg-stats", default="canonical",
                    help="which regularization statistics define the TARGET SPACE. "
-                        "'canonical' (default) pins the published R14 statistics, so your "
+                        "'canonical' (default) pins the published camera-ready statistics, so your "
                         "targets match the leaderboard's; 'estimate' re-estimates them from "
                         "your own train split, which produces a DIFFERENT ground truth and "
                         "non-comparable scores; or a path to a regularization_stats parquet")

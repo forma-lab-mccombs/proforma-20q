@@ -2,8 +2,8 @@
 
 Turns the raw WRDS panel (``compustat_fundq.parquet``) into the benchmark
 artifacts. Faithful port of the Forma research repo's ``src/data`` pipeline;
-every numeric constant, column name, and split rule matches the canonical R14
-build so a rebuild reproduces the paper's data environment.
+every numeric constant, column name, and split rule matches the canonical
+camera-ready build so a rebuild reproduces the paper's data environment.
 
 Two views are produced (ship both):
 
@@ -282,10 +282,11 @@ def compute_scale(df: pd.DataFrame, scaling_cfg: dict) -> pd.Series:
 # ---------------------------------------------------------------------------
 # The asinh-k target, as TOTAL (Pearson) kurtosis: normal = 3. pandas'
 # ``Series.kurtosis()`` returns EXCESS (Fisher) kurtosis, so the target is
-# converted to that scale before comparing. Up to R13 the comparison was
-# against 3.0 on the excess scale, i.e. TOTAL kurtosis 6 -- a Fisher/Pearson
-# slip fixed for R14 (Forma research repo #285). ``task.yaml`` pins the value
-# under ``feature_engineering.k_target_total_kurtosis``.
+# converted to that scale before comparing. Before the camera-ready build the
+# comparison was against 3.0 on the excess scale, i.e. TOTAL kurtosis 6 -- a
+# Fisher/Pearson slip fixed in the camera-ready build (Forma research repo
+# #285). ``task.yaml`` pins the value under
+# ``feature_engineering.k_target_total_kurtosis``.
 DEFAULT_K_TARGET_TOTAL_KURTOSIS = 3.0
 K_TARGET_TOTAL_KURTOSIS_KEY = "k_target_total_kurtosis"
 
@@ -314,7 +315,7 @@ def calculate_k(vals: pd.Series,
 
     Sweeps ``logspace(-2, 3, 250)``; ties keep the smallest k; defaults to 1.0
     when no grid point yields a finite kurtosis. ``target_total_kurtosis=6.0``
-    reproduces the pre-R14 selection bit-exactly."""
+    reproduces the pre-camera-ready selection bit-exactly."""
     target_excess = float(target_total_kurtosis) - 3.0
     best_k, best_diff = 1.0, float("inf")
     for k in np.logspace(-2, 3, num=250):
@@ -757,7 +758,7 @@ def _fill_tabular(panel: TabularPanel, reg_stats: pd.DataFrame, target_items: li
 
     # -- keep conditions that do not need the wide matrix, applied first --
     # Condition 0: drop the earliest `min_lookback-1` GLOBAL quarters, which cannot
-    # carry enough history after feature engineering. On the canonical R13 build
+    # carry enough history after feature engineering. On the canonical submission build
     # these quarters have no rows that survive the scale / all-NaN conditions, so
     # this is a no-op there, but it matches the reference for other sample windows.
     all_quarters = np.unique(panel.qord)
@@ -1158,7 +1159,7 @@ def read_id_maps(processed_dir, suffix: str) -> dict[str, pd.DataFrame]:
     return out
 
 
-# The canonical R14 build's firm universe (README: 43,388 firms; the untrimmed
+# The canonical camera-ready build's firm universe (README: 43,388 firms; the untrimmed
 # Sep-2025 comp.fundq panel after the financial-sector exclusion). The gvkey
 # universe drifts with the Compustat vintage, so unlike the account/industry
 # maps the firm map has no exact pin -- only a count with a drift tolerance,
@@ -1310,10 +1311,10 @@ def split_tuple(df, train_end_year, val_end_year, pre_quarters):
 # Orchestrator
 # ---------------------------------------------------------------------------
 # Columns only a CRSP-link merge attaches. A panel carrying any of them is the
-# pre-R14 link-window-trimmed panel (``compustat_with_permno.parquet``), which
+# pre-camera-ready link-window-trimmed panel (``compustat_with_permno.parquet``), which
 # lacks the pre-IPO, private-period and post-delisting quarters of linked firms
 # (292,812 firm-quarters on the canonical vintage) and duplicates multiply-linked
-# rows. Built against the R14 statistics it would be a different universe that
+# rows. Built against the camera-ready statistics it would be a different universe that
 # still *looks* canonical, so it is refused rather than warned about.
 CRSP_LINK_COLUMNS = ("permno", "permco", "lpermno", "lpermco", "linkdt",
                      "linkenddt", "linktype", "linkprim", "liid")
@@ -1325,8 +1326,8 @@ def check_untrimmed_panel(columns, raw_path="raw panel") -> None:
     if found:
         raise ValueError(
             f"{raw_path} carries CRSP link columns ({', '.join(found)}): it is the "
-            "pre-R14 CRSP-link-window-trimmed panel (compustat_with_permno.parquet). "
-            "From R14 the benchmark universe is untrimmed comp.fundq + "
+            "pre-camera-ready CRSP-link-window-trimmed panel (compustat_with_permno.parquet). "
+            "Since the camera-ready build the benchmark universe is untrimmed comp.fundq + "
             "comp.co_industry; re-run `proforma20q download` to write "
             "compustat_fundq.parquet, or drop the trim before building.")
 
@@ -1344,10 +1345,10 @@ def build(
 
     Args:
         raw_path: path to ``compustat_fundq.parquet`` (the untrimmed panel;
-            a pre-R14 CRSP-link-trimmed panel is refused -- see
+            a pre-camera-ready CRSP-link-trimmed panel is refused -- see
             :func:`check_untrimmed_panel`).
         out_dir: output directory for the processed artifacts.
-        dataset_tag: dataset tag (default: the canonical R14 tag).
+        dataset_tag: dataset tag (default: the canonical camera-ready tag).
         which: which views to build (``"tabular"``, ``"tuple"``).
         reg_stats: optional FROZEN regularization statistics to normalize against
             instead of re-estimating them from this panel -- a path to a

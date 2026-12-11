@@ -46,7 +46,7 @@ from .prompt import (
 )
 from .providers import AnthropicProvider, Completion, Provider, ProviderError
 from .sample import (
-    R14_SAMPLE_FINGERPRINT,
+    CAMERA_READY_SAMPLE_FINGERPRINT,
     BuildPaths,
     check_fingerprint,
     origins_fingerprint,
@@ -181,7 +181,7 @@ def build_meta(cfg: RunConfig, provider: Provider, system_prompt: str, fingerpri
         "system_prompt_sha256": sha256_hex(system_prompt),
         "system_prompt_sha": short_sha(system_prompt),
         "sample_fingerprint": fingerprint,
-        "sample_matches_r14_pin": fingerprint == R14_SAMPLE_FINGERPRINT,
+        "sample_matches_camera_ready_pin": fingerprint == CAMERA_READY_SAMPLE_FINGERPRINT,
         "sample_n_origins": n_sample,
         "industry": cfg.industry,
         "present_in_q0": cfg.present_in_q0,
@@ -258,9 +258,9 @@ def run(cfg: RunConfig, provider: Provider, *, tuple_frame=None) -> dict:
     if not check_fingerprint(fp, cfg.expect_fingerprint):
         raise SystemExit(f"ERROR: sample fingerprint {fp} does not match --expect-fingerprint "
                          f"{cfg.expect_fingerprint}. Refusing to spend on a different sample.")
-    if fp != R14_SAMPLE_FINGERPRINT:
-        print(f"  NOTE: not the pinned R14 sample ({R14_SAMPLE_FINGERPRINT}); scores will not "
-              "be comparable to runs on it.")
+    if fp != CAMERA_READY_SAMPLE_FINGERPRINT:
+        print(f"  NOTE: not the pinned camera-ready sample ({CAMERA_READY_SAMPLE_FINGERPRINT}); "
+              "scores will not be comparable to runs on it.")
 
     system_prompt = load_system_prompt(cfg.prompt_version)
     meta = build_meta(cfg, provider, system_prompt, fp, len(sample))
