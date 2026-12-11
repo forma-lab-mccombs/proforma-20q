@@ -238,6 +238,55 @@ panel carrying CRSP link columns (`permno`, `permco`, `linkdt`, …) has been
 trimmed, so `build` refuses it rather than quietly building a different universe
 that looks canonical.
 
+### What the build writes
+
+Everything lands in `data/processed/` (`--out`). `<suffix>` is `pf_full__<tag>`;
+the default tag gives `pf_full__r14_node_optionD_indfe_val8`. This was listed by
+running the build on the test suite's synthetic panel; the canonical build has
+the same files and column patterns, with all 78 items.
+
+| file | view | split | holds |
+|---|---|---|---|
+| `tabular_train__<suffix>.parquet` | tabular | train (1971–2001) | one row per firm-quarter: features and targets, regularized |
+| `tabular_val__<suffix>.parquet` | tabular | val (2002–2009) | same columns |
+| `tabular_test__<suffix>.parquet` | tabular | test (2010–2024) | same columns; **the evaluation ground truth** |
+| `tuple_train__<suffix>.parquet` | tuple | train | one row per observed (firm, account, quarter): raw values |
+| `tuple_val__<suffix>.parquet` | tuple | val | same, plus 11 earlier quarters of history |
+| `tuple_test__<suffix>.parquet` | tuple | test | same, plus 11 earlier quarters of history |
+| `firm_id_map__<suffix>.csv` | tuple | all | `firm_id_int`, `firm_id` (gvkey string) |
+| `account_id_map__<suffix>.csv` | tuple | all | `account_id`, `account_name` (79 rows: the 78 items and `scale`) |
+| `industry_id_map__<suffix>.csv` | tuple | all | `industry_id`, `industry_name`, `is_reference_level` (49 rows) |
+| `regularization_stats__<suffix>.parquet` | tabular | all | `quarter`, `mu`, `sigma`, `feature`, `k`: the statistics that define the target space (written once; a tuple-only run leaves an existing one alone) |
+| `build_provenance__<suffix>.json` | both | all | which statistics were used, package version, timestamp, views built ([above](#running-the-build)) |
+
+**Tabular columns.** Every value is float32 and in the regularized space
+([defined here](../SUBMISSION.md#schema)), except the two keys:
+
+| column(s) | meaning |
+|---|---|
+| `firm_id` | gvkey string. The scorer reads it as `firm`, and `quarter` as `origin`; a submission uses `firm` and `origin` |
+| `quarter` | the base quarter *t*, as its quarter-end timestamp |
+| `scale_level_0` | the size proxy at *t*, regularized; one column, no lags |
+| `{item}_level_0` … `{item}_level_3` | the item at *t*, *t*−1, *t*−2, *t*−3 (e.g. `niq_level_0`) |
+| `{item}_yoy_0` … `{item}_yoy_7` | year-over-year changes: `yoy_k` is the item at *t*−*k* minus the item at *t*−*k*−4, each in z-space |
+| `{item}_t1` … `{item}_t20` | the target: the item at *t*+*h* (a level, not a change); `NaN` where it is unobserved, or lies beyond the split's last year in train and val |
+| `indff48_0` … `indff48_47` | FF48 industry dummies; all zero for the `unknown` reference level |
+
+That is 4 + 8 + 20 = 32 columns per item, plus `scale_level_0`, 48 dummies and
+the two keys: 32 × 78 + 51 = 2,547 columns on the canonical build. Missing
+`level` and `yoy` cells are imputed per quarter; `t` cells are never imputed. A
+forecast scores against `{item}_t{h}`, and the change it is scored on is
+`prediction − {item}_level_0`.
+
+**Tuple columns.** `firm_id`, `account_id`, `industry_id` (integers, decoded by
+the three maps), `quarter` (integer quarters since 1969Q4, so 1970Q1 is 1) and
+`value` (the **raw** Compustat value, neither scaled nor clamped: a loader
+regularizes at runtime). `scale` is account 60. The parquet also stores the
+row label of the frame it was cut from as an extra `index` column; ignore it.
+The tuple view has no `quarter` timestamp and no target columns: a tuple-trained
+model forms its own targets and writes the submission file itself, using the
+maps.
+
 ### If you train on the tuple view: the id maps
 
 The tuple view stores `firm_id`, `account_id` and `industry_id` as **integers**,

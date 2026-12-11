@@ -133,6 +133,10 @@ You need a **WRDS account** with **Compustat Fundamentals Quarterly** and
 > never retry a failed connection in a loop. See
 > [Authenticate to WRDS](docs/building.md#authenticate-to-wrds) before the first
 > run. Driving this repo from a script or agent? Read [AGENTS.md](AGENTS.md).
+>
+> The single-attempt guarantee is tested with the `wrds` version pinned in
+> `requirements-lock.txt`; `download` refuses to run, rather than risk a second
+> attempt, if the installed version lacks it.
 
 The default `build` and `report-drift` also fetch gated files from Hugging Face.
 Before the first build, log in (`hf auth login`, or set `HF_TOKEN`; older
@@ -153,7 +157,8 @@ the check with a real verdict. Outputs land in `data/processed/`; the tabular
 test file doubles as the ground truth. The default build peaks near 29 GB and
 does not fit on a 34 GB machine; with less than 64 GB, build the two views in
 separate runs ([how](docs/building.md#on-a-machine-with-less-memory)).
-Costs, flags and pitfalls: [docs/building.md](docs/building.md).
+Costs, flags and pitfalls: [docs/building.md](docs/building.md); the files and
+columns it writes: [What the build writes](docs/building.md#what-the-build-writes).
 
 ### 4. Run the baselines and score your model
 
@@ -181,12 +186,13 @@ proforma20q evaluate my_forecasts.parquet --against baselines \
     --grid-rows   data/artifacts/full_sample_grid_rows.parquet
 ```
 
-`elasticnet` and `linear` baselines take hours and need memory planning; see
+`elasticnet` and `linear` baselines take hours and need memory planning, and a
+bare `proforma20q baselines` runs all four, `linear` included; see
 [Reference baselines](docs/reproducing.md#reference-baselines).
 
 ### What needs which access
 
-- **Nothing:** the test suite, `validate`, and
+- **Nothing:** `validate`, the test suite (needs the `dev` extra), and
   `evaluate examples/example_forecast.parquet --truth examples/example_truth.parquet`.
 - **A Hugging Face account with the gates accepted:** downloading the gated
   artifacts. Using the dataset repo's files (the Full-sample mask and row index,

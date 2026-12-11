@@ -67,6 +67,23 @@ def fundq_projection(feature_set: str | None = None) -> list[str]:
                                 prefer_ytd_source=True)
 
 
+class WrdsSingleAttemptError(RuntimeError):
+    """The installed ``wrds`` cannot be driven with exactly one attempt."""
+
+
+def _pinned_wrds_version() -> str:
+    """The ``wrds`` version pinned in ``requirements-lock.txt`` ('unknown' if absent)."""
+    import re  # noqa: PLC0415
+    from pathlib import Path  # noqa: PLC0415
+
+    for base in Path(__file__).resolve().parents:
+        lock = base / "requirements-lock.txt"
+        if lock.is_file():
+            m = re.search(r"^wrds==([^\s#]+)", lock.read_text(encoding="utf-8"), re.M)
+            return m.group(1) if m else "unknown"
+    return "unknown"
+
+
 def _connect_once(wrds_username: str):
     """Open a WRDS connection with **exactly one** authentication attempt.
 
@@ -82,19 +99,27 @@ def _connect_once(wrds_username: str):
     except ImportError as e:  # pragma: no cover
         raise ImportError(
             "the 'wrds' package is required for downloading. Install with "
-            "`pip install proforma-20q[wrds]` and configure ~/.pgpass.") from e
+            "`pip install -e '.[wrds]'` (run from the repository root) and "
+            "configure ~/.pgpass.") from e
 
-    print(f"Connecting to WRDS as {wrds_username} (single attempt; if this fails, "
-          f"stop and check your credentials -- do NOT re-run in a loop)...")
     db = wrds.Connection(wrds_username=wrds_username, autoconnect=False)
     single = getattr(db, "_Connection__make_sa_engine_conn", None)
-    if single is None:  # pragma: no cover - depends on the installed wrds version
-        print("  WARNING: this 'wrds' version exposes no single-attempt connect; "
-              "falling back to Connection.connect(), which may prompt and retry. "
-              "If you are prompted for a password, answer nothing and abort.")
-        db.connect()
-    else:
-        single(raise_err=True)
+    if single is None:
+        # No fallback to ``db.connect()``: it prompts and connects a second time,
+        # the failure this function exists to prevent. Nothing has connected yet.
+        found = getattr(wrds, "__version__", "unknown")
+        raise WrdsSingleAttemptError(
+            f"the installed 'wrds' version ({found}) does not expose the "
+            f"single-attempt connection path, and this package refuses to connect "
+            f"without it: the fallback can prompt and connect a second time, and "
+            f"repeated attempts without a Duo response get the WRDS account "
+            f"deactivated. No connection was made. The version pinned in "
+            f"requirements-lock.txt ({_pinned_wrds_version()}) has it. Install "
+            f"from the lockfile (`pip install -r requirements-lock.txt`, run from "
+            f"the repository root) and retry.")
+    print(f"Connecting to WRDS as {wrds_username} (single attempt; if this fails, "
+          f"stop and check your credentials -- do NOT re-run in a loop)...")
+    single(raise_err=True)
     return db
 
 

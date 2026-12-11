@@ -295,3 +295,66 @@ def test_chunk_query_is_ordered(tmp_path):
              intermediate_dir=tmp_path, connection=db)
     for q in db.fundq_queries():
         assert "ORDER BY f.gvkey, f.datadate" in q
+
+
+# --------------------------------------------------------------------------- #
+# WRDS single-attempt contract: no fallback to Connection.connect()
+# --------------------------------------------------------------------------- #
+def _install_stub_wrds(monkeypatch, *, with_single_attempt: bool, version="9.9.9"):
+    """A stub ``wrds`` module that records every connect call. Never networked."""
+    import sys
+    import types
+
+    calls: list[str] = []
+
+    class Connection:
+        def __init__(self, wrds_username=None, autoconnect=True):
+            calls.append(f"init(autoconnect={autoconnect})")
+
+        def connect(self):
+            calls.append("connect")
+
+    if with_single_attempt:
+        def _single(self, raise_err=False):
+            calls.append(f"single(raise_err={raise_err})")
+        Connection._Connection__make_sa_engine_conn = _single
+
+    mod = types.ModuleType("wrds")
+    mod.Connection = Connection
+    mod.__version__ = version
+    monkeypatch.setitem(sys.modules, "wrds", mod)
+    return calls
+
+
+def test_connect_once_refuses_when_wrds_lacks_single_attempt_path(monkeypatch):
+    from proforma20q.download import (WrdsSingleAttemptError, _connect_once,
+                                      _pinned_wrds_version)
+
+    calls = _install_stub_wrds(monkeypatch, with_single_attempt=False, version="9.9.9")
+    with pytest.raises(WrdsSingleAttemptError) as ei:
+        _connect_once("someone")
+    msg = str(ei.value)
+    assert "9.9.9" in msg                      # the version found
+    assert _pinned_wrds_version() in msg and _pinned_wrds_version() != "unknown"
+    assert "requirements-lock.txt" in msg
+    assert "connect" not in calls              # no fallback, no connection
+    assert not any(c.startswith("single") for c in calls)
+
+
+def test_connect_once_uses_the_single_attempt_path_exactly_once(monkeypatch):
+    from proforma20q.download import _connect_once
+
+    calls = _install_stub_wrds(monkeypatch, with_single_attempt=True)
+    _connect_once("someone")
+    assert calls == ["init(autoconnect=False)", "single(raise_err=True)"]
+
+
+def test_cli_download_exits_nonzero_without_connecting(monkeypatch, tmp_path, capsys):
+    from proforma20q.cli import main
+
+    calls = _install_stub_wrds(monkeypatch, with_single_attempt=False)
+    rc = main(["download", "--wrds-user", "someone", "--out", str(tmp_path / "raw"),
+               "--intermediate-dir", str(tmp_path / "int")])
+    assert rc == 1
+    assert "connect" not in calls
+    assert "Refusing to connect" in capsys.readouterr().err

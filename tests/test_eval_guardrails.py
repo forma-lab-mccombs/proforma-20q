@@ -534,6 +534,25 @@ def test_f24_every_forecast_path_is_printed(with_baselines, capsys):
     assert f"Truth: {w['truth_path']}" in out
 
 
+def test_against_baselines_says_which_baselines_were_added(with_baselines, capsys):
+    w = with_baselines
+    rc, out, _ = _cli(capsys, "evaluate", w["fc_path"], "--truth", w["truth_path"],
+                      "--against", "baselines", "--baseline-dir", w["bdir"])
+    assert rc == 0
+    line = next(ln for ln in out.splitlines() if ln.startswith("--against baselines"))
+    assert str(w["bdir"]) in line and "<name>__predictions.parquet" in line
+    assert "added fade, naive" in line and "not found: elasticnet, linear" in line
+
+
+def test_against_baselines_says_plainly_when_none_is_found(world, capsys):
+    empty = world["tmp"] / "no_baselines_here"
+    rc, out, _ = _cli(capsys, "evaluate", world["fc_path"], "--truth", world["truth_path"],
+                      "--against", "baselines", "--baseline-dir", empty)
+    assert rc == 0 and "Leaderboard" in out        # exit code and scores unchanged
+    line = next(ln for ln in out.splitlines() if ln.startswith("--against baselines"))
+    assert str(empty) in line and "found NONE" in line
+
+
 # --------------------------------------------------------------------------- #
 # F10 -- unreadable forecast: exit 2 and one line, not a traceback
 # --------------------------------------------------------------------------- #
@@ -551,6 +570,35 @@ def test_f10_unreadable_forecast_exits_2_with_one_line(world, capsys):
     world["fc"].drop(columns="prediction").to_parquet(not_fc, engine="fastparquet", index=False)
     rc, _, err = _cli(capsys, "evaluate", not_fc, "--truth", world["truth_path"])
     assert rc == 2 and "prediction" in err and len(err.strip().splitlines()) == 1
+
+
+def _raise_oserror_for(monkeypatch, name):
+    """Make fastparquet raise the raw OSError a non-parquet file can produce
+    ([Errno 22] on Windows) for one file name; other files read normally."""
+    import fastparquet
+
+    real = fastparquet.ParquetFile
+
+    def pf(path, *a, **k):
+        if str(path).endswith(name):
+            raise OSError(22, "Invalid argument")
+        return real(path, *a, **k)
+
+    monkeypatch.setattr(fastparquet, "ParquetFile", pf)
+
+
+def test_unreadable_file_says_it_is_not_a_parquet_file(world, capsys, monkeypatch):
+    bad = world["tmp"] / "text_not_parquet.parquet"
+    bad.write_text("hello\n")
+    _raise_oserror_for(monkeypatch, "text_not_parquet.parquet")
+
+    rc, _, err = _cli(capsys, "validate", bad)
+    assert rc == 2
+    assert "not a readable parquet file" in err and str(bad) in err
+
+    rc, out, err = _cli(capsys, "evaluate", bad, "--truth", world["truth_path"])
+    assert rc == 2 and "Leaderboard" not in out
+    assert "not a readable parquet file" in err and str(bad) in err
 
 
 def test_f10_missing_forecast_file_exits_2(world, capsys):

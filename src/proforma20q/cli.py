@@ -62,13 +62,16 @@ def _auth_failed(e: BaseException) -> bool:
 
 
 def cmd_download(args) -> int:
-    from .download import download
+    from .download import WrdsSingleAttemptError, download
     try:
         download(args.wrds_user, out_dir=args.out,
                  start_year=args.start_year, end_year=args.end_year,
                  intermediate_dir=args.intermediate_dir,
                  chunk_years=args.chunk_years,
                  columns=["*"] if args.all_columns else None)
+    except WrdsSingleAttemptError as e:
+        print(f"Refusing to connect: {e}", file=sys.stderr)
+        return 1
     except Exception as e:  # noqa: BLE001
         if not _auth_failed(e):
             raise
@@ -88,9 +91,12 @@ def cmd_build(args) -> int:
                   f"first, or point --raw at an existing compustat_fundq.parquet.",
                   file=sys.stderr)
             return 2
-        from .download import download
+        from .download import WrdsSingleAttemptError, download
         try:
             raw_path = download(args.wrds_user, out_dir=raw_path.parent)
+        except WrdsSingleAttemptError as e:
+            print(f"Refusing to connect: {e}", file=sys.stderr)
+            return 1
         except Exception as e:  # noqa: BLE001
             if not _auth_failed(e):
                 raise
@@ -272,6 +278,16 @@ def cmd_evaluate(args) -> int:
             if p.exists():
                 forecasts.setdefault(name, p)
                 baselines.add(name)
+        absent = [n for n in ("naive", "fade", "elasticnet", "linear") if n not in baselines]
+        print(f"--against baselines: --baseline-dir is {fc_dir}; looked there for "
+              f"<name>__predictions.parquet (naive, fade, elasticnet, linear): "
+              + (f"added {', '.join(sorted(baselines))}" if baselines
+                 else "found NONE, so no reference baseline is added")
+              + (f"; not found: {', '.join(absent)}." if baselines and absent else "."))
+        if not baselines:
+            print(f"  Your file(s) are scored without a reference. Build them with "
+                  f"`proforma20q baselines --which naive,fade --out {fc_dir}`, or point "
+                  f"--baseline-dir at the directory that holds them.")
     if not forecasts:
         print("No forecast files to evaluate.", file=sys.stderr)
         return 2
@@ -335,6 +351,8 @@ def cmd_validate(args) -> int:
     try:
         problems, n_rows, warnings = scan_forecast_file(args.forecast)
     except Exception as e:  # noqa: BLE001
+        if isinstance(e, OSError) and not isinstance(e, FileNotFoundError):
+            e = f"not a readable parquet file ({e})"
         print(f"FAILED to read {args.forecast}: {e}", file=sys.stderr)
         return 2
     for w in warnings:
