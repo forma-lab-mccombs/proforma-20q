@@ -59,6 +59,41 @@ AGG_LEVELS: dict[str, list[str]] = {
 # central-95% z multiplier (two-sided Gaussian)
 _Z95 = 1.959963984540054
 
+# Below this share of the mask (or, with no mask, of the truth grid's scoreable
+# cells) the common sample is reported as a WARNING rather than a number: every
+# model in the comparison is then being scored on a visibly smaller sample than
+# the one it was submitted for.
+DEFAULT_MIN_COMMON_SHARE = 0.99
+# A forecast with more than this share of its rows off the truth grid is called
+# out as a WARNING rather than a note.
+_UNMATCHED_WARN_SHARE = 0.01
+
+
+class ForecastReadError(RuntimeError):
+    """A forecast could not be read or mapped onto the truth grid."""
+
+
+class SampleMaskError(ValueError):
+    """A sample mask cannot be applied to this truth grid as given."""
+
+
+def bare_bit_mask_message(mask="<bits>.npy") -> str:
+    """Why a grid-aligned bit array is refused on its own, and what to pass."""
+    return (
+        f"{mask} is a grid-aligned bit array: it has no firm ids and is matched to "
+        f"the truth file by ROW POSITION, so only its size can be checked. A build "
+        f"with the canonical row set in a different row order (this package writes "
+        f"firm, quarter; the canonical file is year, firm, quarter) has the right "
+        f"size and would be scored on the wrong cells without any error.\n"
+        f"  Pass the canonical row index, which matches the mask by (firm, origin) "
+        f"value and is correct for any row order or vintage:\n"
+        f"    --grid-rows data/artifacts/full_sample_grid_rows.parquet\n"
+        f"    (python scripts/download_artifacts.py --out data/artifacts "
+        f"--only full_sample_grid_rows.parquet)\n"
+        f"  Or, only if your truth file is row-for-row identical to the one the mask "
+        f"was built from (same rows, same order), assert it:\n"
+        f"    --mask-is-grid-aligned")
+
 
 # --------------------------- density families --------------------------- #
 
@@ -177,11 +212,93 @@ class EvalResult:
     metric columns ``r2, mae, mse, nll, crps, z2, cover95, avg_obs,
     n_complete``. ``n_common`` is the total common-sample size; ``invariant_ok``
     is the coverage-identity self-check.
+
+    The rest says WHICH sample those metrics are on, so that a score cannot be
+    read without it:
+
+    ``sample``
+        ``mask`` (``None``, or the mask's ``form`` / ``path`` / ``grid_rows`` /
+        ``n_cells`` as published / ``n_on_grid``), ``n_grid_cells``,
+        ``n_scoreable`` (truth and baseline finite, and in the mask if there is
+        one), ``n_denominator`` (the mask's cells, or ``n_scoreable`` without a
+        mask), ``n_common``, ``common_share`` (``n_common / n_denominator``),
+        ``binding_model`` and ``min_common_share``.
+    ``models``
+        per model: ``path``, ``n_file_rows``, ``n_unmatched`` (+ ``_share``,
+        ``unmatched_reasons``, ``unmatched_examples``), ``n_duplicate``,
+        ``n_nonfinite_prediction``, ``n_covered`` (cells of the scoreable sample
+        it predicts finitely) and ``coverage`` (``n_covered / n_denominator``).
+    ``warnings``
+        the conditions a reader must not miss (empty or shrunken common sample,
+        rows that matched no truth cell, a positionally matched mask).
+
+    :meth:`report_lines` renders all three; ``evaluate_forecasts(verbose=True)``
+    and the CLI print it.
     """
     metrics: dict[str, pd.DataFrame]
     n_common: int
     invariant_ok: bool
     dropped_targets: list[str] = field(default_factory=list)
+    sample: dict = field(default_factory=dict)
+    models: dict[str, dict] = field(default_factory=dict)
+    warnings: list[str] = field(default_factory=list)
+
+    def sample_line(self) -> str:
+        """One line naming the sample the metrics are on."""
+        sm = self.sample
+        if not sm:
+            return f"Scored sample: {self.n_common:,} cell(s)."
+        mask = sm.get("mask")
+        if mask is None:
+            return (f"Scored sample: NO sample mask -- the common sample of the "
+                    f"{len(self.models)} model(s) passed: {sm['n_common']:,} of the truth "
+                    f"grid's {sm['n_denominator']:,} scoreable cell(s) "
+                    f"({_pct(sm['common_share'])}).")
+        how = mask["form"] + (f"; row index {mask['grid_rows']}" if mask.get("grid_rows") else "")
+        return (f"Scored sample: mask {mask['path']} ({how}) INTERSECT the common sample "
+                f"of the {len(self.models)} model(s) passed: {sm['n_common']:,} of the "
+                f"mask's {mask['n_cells']:,} cell(s) ({_pct(sm['common_share'])}). "
+                f"{mask['n_on_grid']:,} mask cell(s) are on this build's grid, "
+                f"{sm['n_scoreable']:,} of them with BOTH a finite truth and a finite "
+                f"baseline value (the cells that can be scored at all).")
+
+    def report_lines(self) -> list[str]:
+        """The sample, each model's own coverage, and every warning."""
+        sm = self.sample
+        if not sm:
+            return []
+        lines = [self.sample_line()]
+        of = "the mask" if sm.get("mask") else "the truth grid's scoreable cells"
+        lines.append(f"Coverage by model (cells it predicts finitely, as a share of {of}):")
+        width = max((len(str(m)) for m in self.models), default=5)
+        for name, d in self.models.items():
+            extra = []
+            if d["n_unmatched"]:
+                extra.append(f"{d['n_unmatched']:,} row(s) matched no truth cell")
+            if d["n_nonfinite_prediction"]:
+                extra.append(f"{d['n_nonfinite_prediction']:,} row(s) with a non-finite prediction")
+            if d["n_duplicate"]:
+                extra.append(f"{d['n_duplicate']:,} duplicate key(s) dropped")
+            tail = ("; " + "; ".join(extra)) if extra else ""
+            flag = ""
+            if name == sm.get("binding_model"):
+                flag = ("   <-- BINDS the common sample" if d["n_covered"] == sm["n_common"]
+                        else "   <-- lowest coverage")
+            lines.append(f"  {str(name):<{width}}  {d['n_covered']:>13,}  {_pct(d['coverage']):>8}"
+                         f"   of {d['n_file_rows']:,} file row(s){tail}{flag}")
+        for name, d in self.models.items():
+            if not d["n_unmatched"]:
+                continue
+            why = ", ".join(f"{n:,} {r}" for r, n in d["unmatched_reasons"].items())
+            why += (f"; a row can have several reasons, so these can add up to more "
+                    f"than {d['n_unmatched']:,}")
+            eg = "; ".join("(" + ", ".join(f"{k}={v!r}" for k, v in e.items()) + ")"
+                           for e in d["unmatched_examples"])
+            lines.append(f"  {name}: {d['n_unmatched']:,} of {d['n_file_rows']:,} row(s) "
+                         f"({_pct(d['n_unmatched_share'])}) matched no truth cell and were "
+                         f"NOT scored [{why}]. First: {eg}")
+        lines.extend(f"*** WARNING: {w}" for w in self.warnings)
+        return lines
 
     def leaderboard(self, metric: str = "r2") -> pd.DataFrame:
         """One row per model of the global-pool metrics, sorted best-first for
@@ -235,7 +352,10 @@ def evaluate_forecasts(
     allow_missing: bool = False,
     sample_mask: pd.DataFrame | str | None = None,
     grid_rows: pd.DataFrame | str | None = None,
+    mask_is_grid_aligned: bool | None = None,
+    min_common_share: float = DEFAULT_MIN_COMMON_SHARE,
     verbose: bool = True,
+    report: bool = True,
 ) -> EvalResult:
     """Score one or more forecasts against a wide truth frame on the all-models
     common sample.
@@ -269,7 +389,22 @@ def evaluate_forecasts(
             it, the mask is translated onto this build's grid by matching rows on
             (firm, origin) value. Ignored for the keys mask form, which already
             matches by value.
+        mask_is_grid_aligned: what to do with a grid-aligned bit array given
+            WITHOUT ``grid_rows``. Such a mask is matched by row position and
+            only its size can be checked, so a truth frame holding the right
+            rows in another order is scored on the wrong cells. ``True`` asserts
+            the truth frame is row-identical to the one the mask was built on;
+            ``False`` refuses (:class:`SampleMaskError` -- what the CLI does
+            unless ``--mask-is-grid-aligned`` is passed); ``None`` (default)
+            keeps the historical behaviour, applies it by position, and records
+            a warning on the result.
+        min_common_share: warn when the common sample is below this share of the
+            mask (or of the truth grid's scoreable cells when there is no mask).
+            Reporting only -- the scored sample is never changed by it.
         verbose: print progress + coverage diagnostics.
+        report: with ``verbose``, also print :meth:`EvalResult.report_lines`
+            (sample, coverage, warnings). The CLI passes ``False`` and prints
+            them itself, once, under the leaderboard.
 
     Returns:
         :class:`EvalResult`.
@@ -287,11 +422,16 @@ def evaluate_forecasts(
     # (``np.packbits`` of the canonical cell order -- compact, no firm ids, but
     # requires the truth to be the canonical ``tabular_test``).
     mask_bits = None
+    mask_info: dict | None = None
     if sample_mask is not None:
-        mask_bits = _resolve_sample_mask(sample_mask, grid, log, grid_rows=grid_rows)
+        mask_info = {}
+        mask_bits = _resolve_sample_mask(sample_mask, grid, log, grid_rows=grid_rows,
+                                         mask_is_grid_aligned=mask_is_grid_aligned,
+                                         info=mask_info)
 
     # ---- Phase 1: residual arrays per model ----
     residuals: dict[str, dict] = {}
+    sources: dict[str, str | None] = {}
     sigma_family: dict[str, tuple[str, float | None]] = {}
     failed: list[str] = []
     items = forecasts.items() if isinstance(forecasts, dict) else _iter_forecast_list(forecasts)
@@ -307,9 +447,11 @@ def evaluate_forecasts(
                 fam = families.get(name, ("gaussian", None))
                 cache = build_residual(normalize_columns(obj), grid)
         except Exception as e:  # noqa: BLE001
-            failed.append(f"{name} ({e})")
+            where = f" [{obj}]" if isinstance(obj, (str, Path)) else ""
+            failed.append(f"{name}{where} ({type(e).__name__}: {e})")
             continue
         residuals[name] = cache
+        sources[name] = str(obj) if isinstance(obj, (str, Path)) else None
         if cache["sigma"] is not None:
             sigma_family[name] = fam
 
@@ -317,10 +459,12 @@ def evaluate_forecasts(
         msg = (f"{len(failed)} forecast(s) failed to read (dropping them re-bases the "
                f"all-models common sample): " + "; ".join(failed))
         if not allow_missing:
-            raise RuntimeError(msg + ". Pass allow_missing=True to score only the readable models.")
+            raise ForecastReadError(
+                msg + ". Pass allow_missing=True (CLI: --allow-missing) to score only "
+                "the readable models.")
         log(f"  WARNING (allow_missing): {msg}")
     if not residuals:
-        raise RuntimeError("no readable forecasts to evaluate")
+        raise ForecastReadError("no readable forecasts to evaluate")
 
     model_ids = list(residuals)
     log(f"Evaluating {len(model_ids)} model(s) over {len(grid.targets)} target(s), "
@@ -330,6 +474,8 @@ def evaluate_forecasts(
     truth_stats: dict[tuple[str, tuple], dict] = defaultdict(_new_truth_entry)
     model_stats: dict[tuple[str, tuple], dict[str, dict]] = defaultdict(dict)
     n_common_total = 0
+    n_scoreable = 0                              # truth & baseline finite (& in mask)
+    n_covered = dict.fromkeys(model_ids, 0)      # ... that each model predicts finitely
     targets_seen: set[str] = set()
     targets_with_common: set[str] = set()
 
@@ -340,11 +486,19 @@ def evaluate_forecasts(
         targets_seen.add(target)
         res_blocks = {m: np.asarray(residuals[m]["residual"][sl]) for m in model_ids}
 
-        common = act_fin & np.isfinite(base)
-        for r in res_blocks.values():
-            common &= np.isfinite(r)
+        # The sample every model COULD be scored on, before any model's own
+        # coverage is taken out of it.
+        scoreable = act_fin & np.isfinite(base)
         if mask_bits is not None:
-            common &= mask_bits[sl]
+            scoreable &= mask_bits[sl]
+        n_scoreable += int(scoreable.sum())
+        common = scoreable.copy()
+        for m, r in res_blocks.items():
+            fin = np.isfinite(r)
+            # Each model's OWN coverage, counted before the intersection hides
+            # which model shrank it.
+            n_covered[m] += int(np.count_nonzero(scoreable & fin))
+            common &= fin
         n_c = int(common.sum())
         n_common_total += n_c
         if n_c > 0:
@@ -426,9 +580,18 @@ def evaluate_forecasts(
             nm = mb[m]["n_metric"] if m in mb else 0
             if nm != te["n_complete"]:
                 invariant_ok = False
+    # ---- which sample this is, and what each model contributed to it ----
+    sample, models, warn = _describe_sample(
+        grid, mask_info, residuals, sources, n_scoreable, n_covered, n_common_total,
+        min_common_share)
+
     if verbose:
         if invariant_ok:
-            log("  Common-sample invariant holds (every model scored on the identical intersection).")
+            # Worded so it cannot be read as "the sample is complete": it is a
+            # check that the models share ONE cell set, not on how big that is.
+            log("  Common-sample invariant holds: every model is scored on the identical "
+                "cell set. This says nothing about how LARGE that set is -- see the "
+                "coverage lines below.")
         else:
             log("  *** WARNING: common-sample invariant VIOLATED -- pooled metrics not trustworthy.")
         log(f"  Common metric sample: {n_common_total:,} cell(s) present-and-finite in all "
@@ -473,11 +636,114 @@ def evaluate_forecasts(
             df["horizon"] = df["horizon"].astype(int)
         metrics[level] = df
 
-    return EvalResult(metrics=metrics, n_common=n_common_total,
-                      invariant_ok=invariant_ok, dropped_targets=dropped)
+    res = EvalResult(metrics=metrics, n_common=n_common_total,
+                     invariant_ok=invariant_ok, dropped_targets=dropped,
+                     sample=sample, models=models, warnings=warn)
+    if report:
+        for line in res.report_lines():
+            log("  " + line)
+    return res
 
 
-def _remap_bits_via_grid_rows(arr: np.ndarray, grid: TruthGrid, grid_rows, log) -> np.ndarray:
+def _pct(share) -> str:
+    return "n/a" if share is None or not np.isfinite(share) else f"{share:.2%}"
+
+
+def _describe_sample(grid, mask_info, residuals, sources, n_scoreable, n_covered,
+                     n_common, min_common_share):
+    """The ``sample`` / ``models`` / ``warnings`` fields of :class:`EvalResult`.
+
+    Pure bookkeeping over counts the scoring loop already has; it reads no
+    forecast and changes no metric.
+    """
+    # The denominator a reader compares against: the mask as PUBLISHED (so cells
+    # lost to vintage drift count as lost), or -- with no mask -- every cell of
+    # the truth grid that has a finite truth and baseline.
+    n_denom = mask_info["n_cells"] if mask_info else n_scoreable
+
+    def share(n):
+        return n / n_denom if n_denom else float("nan")
+
+    models: dict[str, dict] = {}
+    for name, cache in residuals.items():
+        meta = cache["meta"]
+        n_rows = meta["n_file_rows"]
+        models[name] = {
+            "path": sources.get(name),
+            "n_file_rows": n_rows,
+            "n_unmatched": meta["n_unmatched"],
+            "n_unmatched_share": meta["n_unmatched"] / n_rows if n_rows else float("nan"),
+            "unmatched_reasons": meta.get("unmatched_reasons", {}),
+            "unmatched_examples": meta.get("unmatched_examples", []),
+            "n_duplicate": meta["n_duplicate"],
+            "n_nonfinite_prediction": meta.get("n_nonfinite_prediction", 0),
+            "n_covered": n_covered[name],
+            "coverage": share(n_covered[name]),
+        }
+
+    # The model with the smallest own coverage is the one that binds (when the
+    # common sample equals its coverage) or at least contributes most to the
+    # shrinkage (when models miss different cells).
+    binding = None
+    if models:
+        lowest = min(models, key=lambda m: models[m]["n_covered"])
+        if models[lowest]["n_covered"] < n_scoreable:
+            binding = lowest
+
+    sample = {
+        "mask": dict(mask_info) if mask_info else None,
+        "n_grid_cells": grid.n_cells,
+        "n_scoreable": n_scoreable,
+        "n_denominator": n_denom,
+        "n_common": n_common,
+        "common_share": share(n_common),
+        "binding_model": binding,
+        "min_common_share": min_common_share,
+    }
+    if sample["mask"]:
+        sample["mask"].pop("warning", None)
+
+    of = "the mask" if mask_info else "the truth grid's scoreable cells"
+    warn: list[str] = []
+    if mask_info and mask_info.get("warning"):
+        warn.append(mask_info["warning"])
+    for name, d in models.items():
+        if d["n_unmatched"] and d["n_unmatched_share"] > _UNMATCHED_WARN_SHARE:
+            warn.append(
+                f"{name}: {d['n_unmatched']:,} of {d['n_file_rows']:,} row(s) "
+                f"({_pct(d['n_unmatched_share'])}) matched no truth cell and were not "
+                f"scored. Check the firm ids (gvkey strings), the origin quarters and "
+                f"the target names against the truth file.")
+    if n_common == 0:
+        warn.append(
+            "the scored sample is EMPTY: no cell has a finite truth, a finite baseline "
+            "and a finite prediction from every model"
+            + (" inside the mask" if mask_info else "")
+            + ". Every metric is NaN. Nothing was scored.")
+    elif n_denom and share(n_common) < min_common_share:
+        if binding is None:
+            who = ""
+            if mask_info and mask_info.get("n_on_grid") is not None:
+                who = (f" Every model covers all {n_scoreable:,} scoreable cells, so the "
+                       f"gap is not a model's: it comes from mask cells absent from this "
+                       f"build's grid (only {mask_info['n_on_grid']:,} of the mask's "
+                       f"{mask_info['n_cells']:,} cells are on it).")
+        elif models[binding]["n_covered"] == n_common:
+            who = (f" {binding} binds it: it predicts only "
+                   f"{_pct(models[binding]['coverage'])} of {of}.")
+        else:
+            who = (f" No single model accounts for it (they miss different cells); "
+                   f"{binding} has the lowest coverage, {_pct(models[binding]['coverage'])}.")
+        warn.append(
+            f"the common sample is only {_pct(share(n_common))} of {of} "
+            f"({n_common:,} of {n_denom:,} cells; threshold {min_common_share:.0%}). "
+            f"EVERY model above is scored on those cells only, so none of these numbers "
+            f"is its score on the full sample.{who}")
+    return sample, models, warn
+
+
+def _remap_bits_via_grid_rows(arr: np.ndarray, grid: TruthGrid, grid_rows, log,
+                              info: dict | None = None) -> np.ndarray:
     """Translate a grid-aligned bit array built over the CANONICAL row set onto
     ``grid``, matching rows by ``(firm, origin)`` value.
 
@@ -502,7 +768,7 @@ def _remap_bits_via_grid_rows(arr: np.ndarray, grid: TruthGrid, grid_rows, log) 
         gr = pd.read_parquet(gr)
     gr = normalize_columns(gr)
     if FIRM_COL not in gr.columns or ORIGIN_COL not in gr.columns:
-        raise ValueError(
+        raise SampleMaskError(
             f"grid-rows index must have '{FIRM_COL}' and '{ORIGIN_COL}' columns "
             f"(aliases accepted); got {list(gr.columns)[:6]}")
 
@@ -515,7 +781,7 @@ def _remap_bits_via_grid_rows(arr: np.ndarray, grid: TruthGrid, grid_rows, log) 
     elif arr.size == n_cells_canon:
         bits = arr.astype(bool)
     else:
-        raise ValueError(
+        raise SampleMaskError(
             f"sample mask has {arr.size} entries, but the supplied grid-rows index "
             f"({n_rows_canon:,} rows x {len(grid.targets)} targets x {grid.n_h} horizons) "
             f"implies {n_cells_canon:,} cells (a {packed_len}-byte np.packbits).\n"
@@ -532,7 +798,7 @@ def _remap_bits_via_grid_rows(arr: np.ndarray, grid: TruthGrid, grid_rows, log) 
     canon_key = pd.MultiIndex.from_arrays(
         [canon_firm_ids(gr[FIRM_COL]), canon_origin(gr[ORIGIN_COL])])
     if canon_key.duplicated().any():
-        raise ValueError("grid-rows index has duplicate (firm, origin) rows")
+        raise SampleMaskError("grid-rows index has duplicate (firm, origin) rows")
     this_key = pd.MultiIndex.from_arrays(
         [canon_firm_ids(grid.truth_df[FIRM_COL]), canon_origin(grid.truth_df[ORIGIN_COL])])
 
@@ -545,28 +811,49 @@ def _remap_bits_via_grid_rows(arr: np.ndarray, grid: TruthGrid, grid_rows, log) 
     out = out.reshape(-1)
 
     kept, total = int(out.sum()), int(bits.sum())
+    # "on this build's grid", not "usable": this line is about translating the
+    # mask, and used to be read as the share of the mask that was SCORED.
     log(f"Sample mask (grid-aligned, realigned via grid-rows index): "
-        f"{kept:,} of {total:,} canonical cell(s) usable "
-        f"({kept / total:.4%}); {n_matched:,} of {n_rows_canon:,} canonical rows "
+        f"{kept:,} of the mask's {total:,} cell(s) are on this build's grid "
+        f"({(kept / total if total else float('nan')):.4%}); {n_matched:,} of "
+        f"{n_rows_canon:,} canonical rows "
         f"present in this build, {grid.n_wide - n_matched:,} row(s) here are not in "
-        f"the canonical set.")
+        f"the canonical set. This is mask REALIGNMENT only -- how many of these "
+        f"cells are actually scored is reported after scoring.")
+    if info is not None:
+        info.update(form="grid-aligned bit array, realigned by (firm, origin) value",
+                    n_cells=total, n_on_grid=kept,
+                    n_rows_canonical=n_rows_canon, n_rows_matched=n_matched)
     if n_matched == 0:
-        raise ValueError(
+        raise SampleMaskError(
             "no canonical row matched this build -- the grid-rows index and the truth "
             "frame share no (firm, origin) keys. Check that both describe the same "
             "task/split (e.g. a test-split index against a test truth).")
     return out
 
 
-def _resolve_sample_mask(sample_mask, grid: TruthGrid, log, grid_rows=None) -> np.ndarray:
+def _resolve_sample_mask(sample_mask, grid: TruthGrid, log, grid_rows=None,
+                         mask_is_grid_aligned: bool | None = None,
+                         info: dict | None = None) -> np.ndarray:
     """Return a length-``grid.n_cells`` bool mask from either a grid-aligned bit
-    array (ndarray or ``.npy`` path) or a keys frame/parquet."""
+    array (ndarray or ``.npy`` path) or a keys frame/parquet.
+
+    ``info`` (if given) is filled with what the mask is: ``form``, ``path``,
+    ``grid_rows``, ``n_cells`` as published, ``n_on_grid``.
+    """
+    info = {} if info is None else info
     obj = sample_mask
-    if isinstance(obj, (str, Path)) and str(obj).endswith(".npy"):
+    is_path = isinstance(obj, (str, Path))
+    info["path"] = str(obj) if is_path else "<in-memory mask>"
+    info["grid_rows"] = (str(grid_rows) if isinstance(grid_rows, (str, Path))
+                         else ("<in-memory row index>" if grid_rows is not None else None))
+    if is_path and str(obj).endswith(".npy"):
         obj = np.load(obj)
     if isinstance(obj, np.ndarray):
         if grid_rows is not None:
-            return _remap_bits_via_grid_rows(obj, grid, grid_rows, log)
+            return _remap_bits_via_grid_rows(obj, grid, grid_rows, log, info=info)
+        if mask_is_grid_aligned is False:
+            raise SampleMaskError(bare_bit_mask_message(info["path"]))
         n_cells = grid.n_cells
         packed_len = (n_cells + 7) // 8
         # Validate the source size BEFORE any truncation, so a mask built against a
@@ -579,7 +866,7 @@ def _resolve_sample_mask(sample_mask, grid: TruthGrid, log, grid_rows=None) -> n
         else:
             n_rows = n_cells // (len(grid.targets) * grid.n_h) if grid.n_h else 0
             mask_rows = obj.size * 8 // (len(grid.targets) * grid.n_h) if grid.n_h else 0
-            raise ValueError(
+            raise SampleMaskError(
                 f"grid-aligned sample mask has {obj.size} entries but this truth's grid "
                 f"has {n_cells} cells "
                 f"({len(grid.targets)} targets x {grid.n_h} horizons x {n_rows:,} test "
@@ -604,18 +891,36 @@ def _resolve_sample_mask(sample_mask, grid: TruthGrid, log, grid_rows=None) -> n
                 f"    python scripts/build_full_sample_mask.py --from-bits <bits>.npy "
                 f"--truth <canonical tabular_test>.parquet --out data/artifacts")
         bits = bits.astype(bool)
-        log(f"Sample mask (grid-aligned): {int(bits.sum()):,} of {n_cells:,} cells.")
+        n_set = int(bits.sum())
+        log(f"Sample mask (grid-aligned, matched by ROW POSITION): {n_set:,} of "
+            f"{n_cells:,} cells.")
+        if mask_is_grid_aligned:
+            form = "grid-aligned bit array, matched by row position (asserted row-identical)"
+        else:
+            # Library default: keep the historical behaviour, but never silently.
+            form = "grid-aligned bit array, matched by row position (NOT verified)"
+            info["warning"] = (
+                "the sample mask is a grid-aligned bit array applied by ROW POSITION "
+                "with no row index: only its size was checked. If the truth frame is "
+                "not row-for-row identical to the one the mask was built on (same rows, "
+                "same order) the wrong cells were scored. Pass grid_rows= "
+                "(full_sample_grid_rows.parquet) to match by (firm, origin) value, or "
+                "mask_is_grid_aligned=True to assert the row order.")
+        info.update(form=form, n_cells=n_set, n_on_grid=n_set)
         return bits
     # keys form
     if grid_rows is not None:
         log("Note: --grid-rows ignored -- the keys mask already matches by "
             "(firm, target, origin, horizon) value and needs no realignment.")
+        info["grid_rows"] = None
     mdf = pd.read_parquet(obj) if isinstance(obj, (str, Path)) else obj
     mrow_id, mvalid = grid.map_forecast_rows(normalize_columns(mdf))
     bits = np.zeros(grid.n_cells, dtype=bool)
     bits[mrow_id[mvalid]] = True
     log(f"Sample mask (keys): {int(bits.sum()):,} grid cell(s) "
         f"({int(mvalid.sum()):,} of {len(mdf):,} key rows on-grid).")
+    info.update(form="keys, matched by (firm, target, origin, horizon) value",
+                n_cells=len(mdf), n_on_grid=int(bits.sum()))
     return bits
 
 
