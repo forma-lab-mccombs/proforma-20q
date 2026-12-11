@@ -122,6 +122,7 @@ class ConversionReport:
     n_no_scale: int = 0              # no usable size proxy at (firm, origin)
     n_no_stats: int = 0              # no (k, mu, sigma) for (target, origin quarter)
     n_clipped: int = 0               # |z| reached the clamp
+    n_nan_stats: int = 0             # (k, mu, sigma) found, but mu or sigma is NaN
     n_ratio_checked: int = 0         # rows with a finite |v| / S
     n_ratio_large: int = 0           # ... of which |v| / S > UNITS_RATIO_LIMIT
     # target -> [n_ratio_checked, n_ratio_large, n_ratio_small, n_nonzero, n_negative]
@@ -139,6 +140,11 @@ class ConversionReport:
             out["no_stats"] = (
                 f"{self.n_no_stats:,} of {self.n_rows:,} forecasts have no regularization "
                 "statistics for their (target, origin quarter) and were written as NaN")
+        if self.n_nan_stats:
+            out["nan_stats"] = (
+                f"{self.n_nan_stats:,} of {self.n_rows:,} forecasts have a NaN mean or "
+                "standard deviation in their regularization statistics and were written "
+                "as NaN")
         worst = sorted(((v[1] / v[0], t) for t, v in self.by_target.items()
                         if v[0] >= MIN_ROWS_FOR_A_CHECK and v[1] / v[0] > UNITS_ITEM_SHARE_LIMIT),
                        reverse=True)
@@ -189,12 +195,13 @@ class ConversionReport:
 # ---------------------------------------------------------------------------
 def _firm_keys(values) -> np.ndarray:
     """Join key per firm id: ``'001045'`` and ``'1045'`` are the same firm (as
-    in the evaluator), any other id is itself."""
-    out = []
-    for v in values:
-        s = str(v).strip()
-        out.append(str(int(s)) if s.isdigit() else s)
-    return np.asarray(out, dtype=object)
+    in the evaluator), any other id is itself. Canonicalised with the
+    evaluator's own :func:`~proforma20q.truth_grid.canon_firm_ids`, so a
+    float-like id such as ``'1045.0'`` is the same firm too."""
+    from .truth_grid import canon_firm_ids
+    s = pd.Series([str(v).strip() for v in values], dtype=object)
+    canon = canon_firm_ids(s).astype(object)
+    return np.asarray([str(c) for c in canon], dtype=object)
 
 
 def _quarter_periods(values) -> pd.Series:
@@ -490,19 +497,20 @@ class UsdConverter:
         # eps=0: the build's targets divide by sigma itself (build.py::_normalize).
         z = regularize(v, k, mu, sigma, scale=scale, clip=self.max_abs_z, eps=0.0)
         z = np.where(np.isfinite(z), z, np.nan)
-        self._count(v, scale, k, z, t_codes, t_names)
+        self._count(v, scale, k, z, t_codes, t_names, mu, sigma)
 
         out = df[[FIRM_COL, TARGET_COL, ORIGIN_COL, HORIZON_COL]].copy()
         out[PREDICTION_COL] = z
         return out
 
-    def _count(self, v, scale, k, z, t_codes, t_names) -> None:
+    def _count(self, v, scale, k, z, t_codes, t_names, mu, sigma) -> None:
         r = self.report
         ok_v = np.isfinite(v)
         r.n_rows += int(v.size)
         r.n_nonfinite_input += int((~ok_v).sum())
         r.n_no_scale += int(np.isnan(scale).sum())
         r.n_no_stats += int(np.isnan(k).sum())
+        r.n_nan_stats += int((np.isfinite(k) & (np.isnan(mu) | np.isnan(sigma))).sum())
         fin = np.isfinite(z)
         r.n_converted += int(fin.sum())
         r.n_clipped += int((np.abs(z[fin]) >= self.max_abs_z).sum())

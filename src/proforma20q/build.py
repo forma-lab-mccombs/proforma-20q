@@ -1471,7 +1471,19 @@ def write_provenance(out_dir, suffix: str, *, reg_stats: dict | None, dataset_ta
     path = provenance_path(out_dir, suffix)
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    # On Windows an antivirus scanner or indexer can briefly hold the target
+    # and make the replace raise PermissionError; do not abort a long build
+    # for that. A persistent failure still raises.
+    import os
+    import time
+    for attempt in range(5):
+        try:
+            os.replace(tmp, path)
+            break
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.2)
     return path
 
 
@@ -1808,11 +1820,27 @@ def build(
         if write_stats:
             log("Using FROZEN regularization stats (in-memory) ...")
 
+    views_done: list[str] = []
+    views_requested = [v for v in VIEWS if v in which]
+
+    def _record_provenance() -> Path:
+        return write_provenance(out_dir, suffix,
+                                reg_stats=reg_info if write_stats else None,
+                                view_reg_stats=reg_info, dataset_tag=dataset_tag,
+                                rebuilding=views_requested, completed=views_done,
+                                call_started=call_started)
+
     written: dict[str, Path] = {}
     if write_stats:
         if reg_info["space"] != "estimate":
             reg_stats = reg_stats.copy()
             reg_stats["quarter"] = pd.to_datetime(reg_stats["quarter"])
+        # The unfinished-view record goes down BEFORE the statistics file
+        # changes: a run killed in between must not leave the old sidecar
+        # vouching for a tabular view whose statistics file is already new.
+        reg_info["written_file"] = reg_path.name
+        reg_info["written_md5"] = None
+        _record_provenance()
         reg_stats.to_parquet(reg_path, engine="fastparquet", index=False)
         written["reg_stats"] = reg_path
         reg_info["written_file"] = reg_path.name
@@ -1827,16 +1855,6 @@ def build(
     # incomplete -- then again as each view completes. A build that dies
     # half-way therefore leaves an honest record of what the directory holds
     # (including that a view is unfinished), rather than the previous run's.
-    views_done: list[str] = []
-    views_requested = [v for v in VIEWS if v in which]
-
-    def _record_provenance() -> Path:
-        return write_provenance(out_dir, suffix,
-                                reg_stats=reg_info if write_stats else None,
-                                view_reg_stats=reg_info, dataset_tag=dataset_tag,
-                                rebuilding=views_requested, completed=views_done,
-                                call_started=call_started)
-
     written["provenance"] = _record_provenance()
 
     if "tuple" in which:

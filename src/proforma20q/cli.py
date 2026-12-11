@@ -14,7 +14,7 @@ drift statistics are fetched on demand from gated Hugging Face repositories
 under the Forma Non-Commercial Research Licence (the dataset bundle under its
 WRDS-Conditioned variant -- see NOTICE); the code here is Apache-2.0.
 `validate` and `evaluate` against `examples/` need no credentials at all; a
-build needs the user's own WRDS credentials (see README).
+build needs the user's own WRDS credentials (see docs/building.md).
 """
 from __future__ import annotations
 
@@ -381,7 +381,7 @@ def _print_verify(processed_dir, suffix) -> None:
               f"`not built` is not a mismatch, but a build without\n  a view cannot "
               f"match the whole published build.)")
     if not rep["all_match"]:
-        # Expected on any fresh WRDS pull (Compustat is revised; see README).
+        # Expected on any fresh WRDS pull (Compustat is revised; see docs/reproducing.md).
         # Without this pointer, the last thing a ~50-minute build prints is a
         # wall of "mismatch" with no verdict.
         print("  NOTE: md5 mismatches are EXPECTED on a fresh WRDS pull -- "
@@ -403,6 +403,8 @@ def _print_drift(processed_dir, suffix, reference=None) -> int:
           comparable. A missing precondition, not a verdict on the build
     3     NOT VERIFIED -- the canonical statistics could not be fetched (the
           network, the gate) or do not apply, so no comparison was performed
+          (and nothing had definitely failed: a definite failure above is
+          still 1, with the reason printed as a note)
     ====  ==================================================================
 
     Only 0 means the build was checked and passed. 1 is the only code that is
@@ -545,7 +547,15 @@ def _print_drift(processed_dir, suffix, reference=None) -> int:
               f"what exists: the {' and '.join(judged) or 'statistics file'}"
               f"{' view' if judged else ''}.")
 
-    if rep.get("_not_verified"):
+    if rep.get("_not_verified") and rep.get("_definite_failure"):
+        # The build already definitely FAILED (an incomplete view, a missing or
+        # mismatched artifact, a bad id map): that is the verdict, exit 1. The
+        # reason the canonical statistics were not applied is kept as a note.
+        print("\n  NOTE: the canonical per-column statistics could not be applied, "
+              "so the remaining drift\n  comparison was NOT performed. Reason:")
+        for line in rep["_not_verified"].splitlines():
+            print(f"    {line}")
+    elif rep.get("_not_verified"):
         # Nothing was compared. Say so in those words and exit non-zero: the
         # published promise is "verified by published checksums", and a
         # reference that could not be reached means UNVERIFIED, not "fine".
