@@ -324,17 +324,20 @@ def _msg_line(cid, text=ANSWER):
 class AnthropicBatchWire:
     """Message Batches API over a mock transport: create, retrieve, results."""
 
-    def __init__(self, make_line=_msg_line, api_key="sk-test-key-0001"):
+    def __init__(self, make_line=_msg_line, api_key="sk-test-key-0001", **provider_kw):
         self.make_line = make_line
         self.submits: list[list[str]] = []
         self.polls = self.downloads = 0
         self.served: dict[str, bytes] = {}
+        self.requests: list = []
+        self.extra = b""                    # lines the provider adds to the results file
         self.provider = PV.AnthropicProvider(model=CLAUDE, api_key=api_key, poll_secs=0,
-                                             http_client=_client(self.handle))
+                                             http_client=_client(self.handle), **provider_kw)
         self.provider._sleep = lambda s: None
 
     def handle(self, req):
         path = req.url.path
+        self.requests.append(req)
         if req.method == "POST" and path == "/v1/messages/batches":
             self.submits.append([r["custom_id"] for r in json.loads(req.content)["requests"]])
             return httpx.Response(200, json={"id": f"msgbatch_{len(self.submits)}",
@@ -344,7 +347,7 @@ class AnthropicBatchWire:
             bid = path.split("/")[-2]
             ids = self.submits[int(bid.split("_")[1]) - 1]
             body = "".join(json.dumps(self.make_line(cid), ensure_ascii=False) + "\n"
-                           for cid in ids).encode("utf-8")
+                           for cid in ids).encode("utf-8") + self.extra
             self.served[bid] = body
             return httpx.Response(200, content=body)
         if req.method == "GET" and "/v1/messages/batches/" in path:
@@ -546,6 +549,12 @@ def test_openai_batch_saves_output_and_error_files(build):
     b = json.loads((run_dir / R.BATCH_SIDECAR).read_text())["batches"][0]
     assert b["output_files"] == ["batch_output__batch_7.jsonl", "batch_errors__batch_7.jsonl"]
     assert (b["n_succeeded"], b["n_errored"], b["n_unparsed"]) == (n - 2, 1, 1)
+    # enough to fetch the results again by hand: the file ids, the URLs, the final status
+    assert (b["output_file_id"], b["error_file_id"]) == ("file-out", "file-err")
+    assert b["final_status"]["status"] == "completed" and b["output_urls"] == {
+        "batch_output__batch_7.jsonl": "https://api.openai.com/v1/files/file-out/content",
+        "batch_errors__batch_7.jsonl": "https://api.openai.com/v1/files/file-err/content"}
+    assert (b["n_non_json_lines"], b["n_unknown_custom_id"]) == (0, 0)
     # the next run resubmits ONLY the request that failed -- not the unparsed one
     R.run(_cfg(build, mode="batch", wait=False), p)
     assert state["submits"][1] == [ids[-1]] and len(state["gets"]) == 2
@@ -796,6 +805,127 @@ def test_credential_header_names_and_url_redaction():
                              extra_headers={"x-portkey-api-key": "pk-12345678"}).describe()
     assert "sk-abcdefgh" not in json.dumps(d) and "pk-12345678" not in json.dumps(d)
     assert d["extra_header_names"] == ["x-portkey-api-key"]
+
+
+# ---------------------------------------------------------------------------
+# gateway credentials come from the environment, never from the command line
+# ---------------------------------------------------------------------------
+ENV = {"PORTKEY_API_KEY": "pk-ENV-SECRET-000111", "GATEWAY_ROUTE": "route-ENV-VALUE-2222"}
+HEADER_ENV = ["x-portkey-api-key=PORTKEY_API_KEY", "x-route=GATEWAY_ROUTE"]
+
+
+def test_header_env_value_is_sent_but_never_recorded(build, monkeypatch, capsys):
+    for var, value in ENV.items():
+        monkeypatch.setenv(var, value)
+    leaked = " ".join(ENV.values())
+
+    def echo(n, req):                       # a gateway that echoes the headers it was sent
+        assert req.headers["x-portkey-api-key"] == ENV["PORTKEY_API_KEY"]
+        assert req.headers["x-route"] == ENV["GATEWAY_ROUTE"] and "authorization" not in req.headers
+        if n == 1:
+            return httpx.Response(401, json={"error": {"message": f"denied for {leaked}"}})
+        return chat_body(text=ANSWER + f"\nleak: {leaked}")
+
+    p = openai_sync(echo, api_key=None, header_env=HEADER_ENV, base_url="https://gw.example/v1",
+                    extra_headers=["x-trace-label: visible-label-value"])
+    # every --header-env value is a secret, whatever its header is called
+    assert set(ENV.values()) <= set(p.secrets()) and "visible-label-value" not in p.secrets()
+    d = p.describe()
+    assert d["extra_header_names"] == ["x-portkey-api-key", "x-route", "x-trace-label"]
+    assert d["header_env"] == {"x-portkey-api-key": "PORTKEY_API_KEY", "x-route": "GATEWAY_ROUTE"}
+    R.run(_cfg(build, dry_run=True), p)
+    R.run(_cfg(build, mode="sync", limit=3), p)
+    assert len(p.calls) == 3                                           # the values were sent
+
+    wire = AnthropicBatchWire(make_line=lambda cid: _msg_line(cid, text=f"{ANSWER}\nleak {leaked}"),
+                              api_key=None, header_env=HEADER_ENV, base_url="https://gw.example")
+    R.run(_cfg(build, mode="batch"), wire.provider)
+    assert all(r.headers["x-portkey-api-key"] == ENV["PORTKEY_API_KEY"] and "x-api-key"
+               not in r.headers for r in wire.requests) and len(wire.requests) >= 3
+
+    out = capsys.readouterr()
+    files = [f for f in (build[4] / "runs").rglob("*") if f.is_file()]
+    assert {R.RESPONSES, R.RAW_RESPONSES, R.RUN_META, R.BATCH_SIDECAR, R.DRY_RUN_REQUEST,
+            "batch_output__msgbatch_1.jsonl"} <= {f.name for f in files}
+    for value in ENV.values():
+        assert value not in out.out and value not in out.err and value not in json.dumps(d)
+        for f in files:
+            assert value.encode() not in f.read_bytes(), (f.name, value)
+    gpt_dir = _run_dir(build, GPT)
+    meta = json.loads((gpt_dir / R.RUN_META).read_text())
+    assert meta["header_env"] == d["header_env"]                       # variable NAMES only
+    assert meta["extra_header_names"] == d["extra_header_names"]
+    recs, raws = _resp(gpt_dir), _raw(gpt_dir)
+    assert PV.REDACTED in recs[0]["error"] and PV.REDACTED in raws[0]["raw"]["error"]["message"]
+    assert recs[1]["completion"] == f"{ANSWER}\nleak: {PV.REDACTED} {PV.REDACTED}"
+    assert PV.REDACTED in (_run_dir(build, CLAUDE) / "batch_output__msgbatch_1.jsonl").read_text()
+
+
+def test_header_env_errors_are_clear_and_never_echo_a_value(build, monkeypatch, capsys):
+    from proforma20q.cli import main
+    pdir, _tup, _s, sp, tmp = build
+    monkeypatch.delenv("PORTKEY_API_KEY", raising=False)
+    base = ["llm", "run", "--model", GPT, "--sample", str(sp), "--processed", str(pdir),
+            "--tag", TAG, "--out", str(tmp / "runs"), "--base-url", "https://gw.example/v1"]
+    env_flag = ["--header-env", "x-portkey-api-key=PORTKEY_API_KEY"]
+    run_dir = _run_dir(build, GPT)
+
+    # the variable is unset: a clear error before anything is sent or written ...
+    for mode in ("sync", "batch"):
+        assert main(base + env_flag + ["--mode", mode]) == 2
+        err = capsys.readouterr().err
+        assert "environment variable PORTKEY_API_KEY is not set" in err and "Traceback" not in err
+    assert not (run_dir / R.RESPONSES).exists() and not (run_dir / R.BATCH_SIDECAR).exists()
+    # ... but a dry run, which sends nothing, does not need it
+    assert main(base + env_flag + ["--dry-run"]) == 0
+    capsys.readouterr()
+
+    # the credential itself typed where the variable NAME belongs: refused, not echoed
+    typo = "pk-live-TYPED-BY-MISTAKE-77"
+    for flags in (["--header-env", f"x-portkey-api-key={typo}"],
+                  ["--header", f"x-portkey-api-key={typo}"],
+                  ["--header-env", "x-portkey-api-key"]):
+        assert main(base + flags + ["--dry-run"]) == 2
+        io = capsys.readouterr()
+        assert typo not in io.out + io.err and "ERROR" in io.err
+    # the same header from both flags: refused
+    monkeypatch.setenv("PORTKEY_API_KEY", ENV["PORTKEY_API_KEY"])
+    assert main(base + env_flag + ["--header", "X-Portkey-Api-Key: other", "--dry-run"]) == 2
+    assert "both --header and --header-env" in capsys.readouterr().err
+    # a value too short to redact is refused rather than risk recording it
+    monkeypatch.setenv("PORTKEY_API_KEY", "abc12")
+    with pytest.raises(PV.ProviderError, match="shorter than 8") as ei:
+        PV.OpenAIProvider(model=GPT, header_env=env_flag[1:]).check_credentials()
+    assert "abc12" not in str(ei.value)
+
+    # --header still works, with a pointer to the safer flag (the name only)
+    literal = "pk-ON-THE-COMMAND-LINE-55"
+    assert main(base + ["--header", f"x-portkey-api-key: {literal}", "--dry-run"]) == 0
+    io = capsys.readouterr()
+    assert "--header-env" in io.err and "x-portkey-api-key" in io.err
+    assert literal not in io.out + io.err
+    assert all(literal.encode() not in f.read_bytes() for f in run_dir.iterdir() if f.is_file())
+
+
+def test_cli_header_env_reaches_the_request(monkeypatch):
+    import argparse
+
+    from proforma20q.llm.cli import _provider
+    monkeypatch.setenv("PORTKEY_API_KEY", ENV["PORTKEY_API_KEY"])
+    args = argparse.Namespace(provider=None, model=CLAUDE, effort="paper", max_tokens=64000,
+                              base_url="https://gw.example", header=["x-portkey-provider: anthropic"],
+                              header_env=HEADER_ENV[:1], poll_secs=60.0, openai_api=None)
+    p = _provider(args)
+    h = p.headers()
+    assert h["x-portkey-api-key"] == ENV["PORTKEY_API_KEY"] and h["x-portkey-provider"] == "anthropic"
+    assert "x-api-key" not in h and p.secrets() == [ENV["PORTKEY_API_KEY"]]
+    p.check_credentials()                                               # a gateway header suffices
+    assert p.batch_route == "auto"
+    args.batch_route = "portkey"
+    assert _provider(args).batch_route == "portkey"
+    args.model = GPT                        # the gateway's batch API carries Anthropic batches only
+    with pytest.raises(ValueError, match="Anthropic batches only"):
+        _provider(args)
 
 
 # ---------------------------------------------------------------------------
@@ -1053,3 +1183,307 @@ def test_run_dir_from_before_the_raw_archive_still_resumes_and_scores(build, cap
     assert rep["n_origins_scored"] == n and rep["origins_dropped"] == {}
     assert summarize_cost(recs, GPT)["billed_calls"] == n
     assert R.reparse(run_dir)["unparsed_before"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Anthropic batches through the Portkey gateway; bounded retries
+#
+# Built from the gateway's DOCUMENTED shapes (POST /v1/batches, GET
+# /v1/batches/{id}, GET /v1/batches/{id}/output) and the one behaviour seen
+# on a real ended batch: the native results route answers HTTP 500. Nothing
+# here has run against the real gateway.
+# ---------------------------------------------------------------------------
+GATEWAY = "https://api.portkey.ai"
+PORTKEY_500 = {"status": "failure", "message": "Something went wrong"}
+
+
+class PortkeyWire:
+    """A gateway that proxies Anthropic's batch create and retrieve, answers
+    500 on the native results route, and serves its own batch API."""
+
+    def __init__(self, n_origins, **provider_kw):
+        self.n = n_origins
+        self.submits: list[tuple[str, list[str]]] = []      # (route, custom ids)
+        self.hits: list[str] = []
+        self.output_status = 200                            # of /v1/batches/{id}/output
+        self.output_body = None                             # None: one result line per request
+        self.portkey_polls = 0
+        self.sleeps: list[float] = []
+        self.served = b""
+        provider_kw.setdefault("header_env", ["x-portkey-api-key=PORTKEY_API_KEY"])
+        provider_kw.setdefault("extra_headers", ["x-portkey-provider: anthropic"])
+        self.provider = PV.AnthropicProvider(model=CLAUDE, api_key=None, poll_secs=0,
+                                             base_url=GATEWAY, http_client=_client(self.handle),
+                                             **provider_kw)
+        self.provider._sleep = self.sleeps.append
+
+    def handle(self, req):
+        path = req.url.path
+        self.hits.append(f"{req.method} {path}")
+        assert req.headers["x-portkey-api-key"] == ENV["PORTKEY_API_KEY"]
+        assert req.headers["x-portkey-provider"] == "anthropic" and "x-api-key" not in req.headers
+        if req.method == "POST" and path in ("/v1/messages/batches", "/v1/batches"):
+            ids = [r["custom_id"] for r in json.loads(req.content)["requests"]]
+            self.submits.append((path, ids))
+            return httpx.Response(200, json={"id": f"msgbatch_{len(self.submits)}"})
+        if path.endswith("/results"):                       # the native route, through the gateway
+            return httpx.Response(500, json=PORTKEY_500)
+        if path.endswith("/output"):
+            if self.output_status != 200:
+                return httpx.Response(self.output_status, json=PORTKEY_500)
+            ids = self.submits[-1][1]
+            self.served = self.output_body if self.output_body is not None else "".join(
+                json.dumps(_msg_line(cid), ensure_ascii=False) + "\n" for cid in ids).encode("utf-8")
+            return httpx.Response(200, content=self.served)
+        bid = path.rsplit("/", 1)[1]
+        if path.startswith("/v1/messages/batches/"):
+            return httpx.Response(200, json={"id": bid, "processing_status": "ended",
+                                             "request_counts": {"succeeded": self.n},
+                                             "results_url": "https://api.anthropic.com/past/the/gateway"})
+        if path.startswith("/v1/batches/"):                 # OpenAI-shaped; status may be null
+            self.portkey_polls += 1
+            done = self.n if self.portkey_polls > 1 else 0
+            return httpx.Response(200, json={"id": bid, "status": None, "request_counts": {
+                "total": self.n, "completed": done, "failed": 0}})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+    def count(self, suffix):
+        return sum(h.endswith(suffix) for h in self.hits)
+
+
+@pytest.fixture()
+def portkey_env(monkeypatch):
+    monkeypatch.setenv("PORTKEY_API_KEY", ENV["PORTKEY_API_KEY"])
+
+
+def _batch_entry(run_dir, i=0):
+    return json.loads((run_dir / R.BATCH_SIDECAR).read_text())["batches"][i]
+
+
+def test_gateway_results_500_falls_back_to_the_gateway_output_route(build, portkey_env):
+    n = _n_origins(build)
+    wire = PortkeyWire(n)                                   # --batch-route auto (the default)
+    s = R.run(_cfg(build, mode="batch"), wire.provider)
+    run_dir = _run_dir(build, CLAUDE)
+    assert s["answered"] == n and wire.submits[0][0] == "/v1/messages/batches"
+    # the native results route failed once; the gateway's own was tried at once, not after a wait
+    assert wire.count("/results") == 1 and wire.count("/output") == 1 and wire.sleeps == []
+    saved = run_dir / "batch_output__msgbatch_1.jsonl"
+    assert saved.read_bytes() == wire.served and len(_raw(run_dir)) == len(_resp(run_dir)) == n
+    b = _batch_entry(run_dir)
+    assert b["collected"] and b["batch_route"] == "auto"
+    assert b["output_urls"] == {saved.name: f"{GATEWAY}/v1/batches/msgbatch_1/output"}
+    assert json.loads((run_dir / R.RUN_META).read_text())["batch_route"] == "auto"
+    assert ENV["PORTKEY_API_KEY"] not in (run_dir / R.BATCH_SIDECAR).read_text()
+    R.run(_cfg(build, mode="batch"), wire.provider)         # nothing more to fetch or send
+    assert len(wire.submits) == 1 and wire.count("/output") == 1
+
+
+def test_results_fetch_stops_after_bounded_attempts_and_nothing_is_resubmitted(build, portkey_env):
+    n = _n_origins(build)
+    wire = PortkeyWire(n)
+    wire.output_status = 500                                # no route serves the results
+    wire.provider.max_attempts = 3
+    with pytest.raises(PV.ProviderError) as ei:
+        R.run(_cfg(build, mode="batch"), wire.provider)
+    msg = str(ei.value)
+    assert "batch msgbatch_1 results" in msg and "after 3 attempts" in msg
+    assert "nothing was resubmitted" in msg and "remain retrievable" in msg
+    assert ENV["PORTKEY_API_KEY"] not in msg
+    assert wire.count("/results") == 3 and wire.count("/output") == 3 and len(wire.sleeps) == 2
+    run_dir = _run_dir(build, CLAUDE)
+    b = _batch_entry(run_dir)
+    assert b["batch_id"] == "msgbatch_1" and not b["collected"] and "output_files" not in b
+    assert not list(run_dir.glob("batch_output__*")) and _resp(run_dir) == []
+    with pytest.raises(SystemExit, match="uncollected batch"):         # sync would pay twice
+        R.run(_cfg(build, mode="sync"), wire.provider)
+
+    wire.output_status = 200                                # the gateway recovers: same command
+    s = R.run(_cfg(build, mode="batch"), wire.provider)
+    assert s["answered"] == n and len(wire.submits) == 1 and _batch_entry(run_dir)["collected"]
+
+
+def test_retries_are_bounded_on_the_direct_route_too(tmp_path):
+    hits = []
+
+    def handler(req):
+        hits.append(req.url.path)
+        return httpx.Response(404 if "gone" in req.url.path else 529, json={"error": {"message": "x"}})
+
+    p = PV.AnthropicProvider(model=CLAUDE, api_key="sk-test-key-0001", poll_secs=0,
+                             http_client=_client(handler))
+    p._sleep = lambda s: None
+    assert p.max_attempts == PV.MAX_FETCH_ATTEMPTS and p._batch_routes() == ("native",)
+    with pytest.raises(PV.ProviderError, match=r"batch msgbatch_9 retrieve: still failing after 15"):
+        p.poll_batch("msgbatch_9")
+    assert hits == ["/v1/messages/batches/msgbatch_9"] * 15            # one route, bounded
+    # a hard refusal is raised at once: retrying cannot help
+    hits.clear()
+    with pytest.raises(PV.ProviderError, match="HTTP 404"):
+        p.poll_batch("gone_1")
+    assert len(hits) == 1
+    # OpenAI: the same bound, and the batch is named
+    q = PV.OpenAIProvider(model=GPT, api_key="sk-test-key-0001", poll_secs=0,
+                          http_client=_client(handler))
+    q._sleep = lambda s: None
+    q.max_attempts = 2
+    with pytest.raises(PV.ProviderError, match="batch batch_3 retrieve: still failing after 2"):
+        q.poll_batch("batch_3")
+    with pytest.raises(PV.ProviderError, match=r"batch batch_3 results \(batch_output__batch_3.jsonl\)"):
+        q.download_batch_outputs("batch_3", {"output_file_id": "f1"}, tmp_path)
+    assert not list(tmp_path.iterdir())                                # no half-written file
+
+
+def test_portkey_batch_route_uses_the_gateway_batch_api(build, portkey_env):
+    n = _n_origins(build)
+    wire = PortkeyWire(n, batch_route="portkey")
+    assert wire.provider.describe()["batch_route"] == "portkey"
+    s = R.run(_cfg(build, mode="batch"), wire.provider)
+    run_dir = _run_dir(build, CLAUDE)
+    assert s["answered"] == n
+    assert not any("/v1/messages/" in h for h in wire.hits)            # the gateway's API only
+    assert wire.submits == [("/v1/batches", [r["custom_id"] for r in _resp(run_dir)])]
+    # status null with the counts complete is terminal; the first poll was not
+    assert wire.portkey_polls == 2 and wire.count("/output") == 1
+    b = _batch_entry(run_dir)
+    assert b["collected"] and b["batch_route"] == "portkey" and b["n_succeeded"] == n
+    assert b["final_status"]["request_counts"] == {"total": n, "completed": n, "failed": 0}
+    assert b["output_urls"] == {"batch_output__msgbatch_1.jsonl":
+                                f"{GATEWAY}/v1/batches/msgbatch_1/output"}
+    assert json.loads((run_dir / R.RUN_META).read_text())["batch_route"] == "portkey"
+    raw = _raw(run_dir)[0]
+    assert raw["raw"] == _msg_line(raw["custom_id"]) and raw["batch_id"] == "msgbatch_1"
+
+
+def test_batch_route_choices_and_status_shapes():
+    P = PV.AnthropicProvider
+    direct = P(model=CLAUDE, api_key="k")
+    assert direct.batch_route == "auto" and direct._batch_routes() == ("native",)
+    assert direct.batch_output_sources("b1", {"results_url": "https://api.anthropic.com/r"}) == [
+        ("batch_output__b1.jsonl", ["https://api.anthropic.com/r"])]
+    gw = P(model=CLAUDE, api_key="k", base_url=GATEWAY + "/")
+    assert gw._batch_routes() == ("native", "portkey")
+    assert gw.batch_output_sources("b1", {"results_url": "https://api.anthropic.com/r"}) == [
+        ("batch_output__b1.jsonl", [f"{GATEWAY}/v1/messages/batches/b1/results",
+                                    f"{GATEWAY}/v1/batches/b1/output"])]
+    native = P(model=CLAUDE, api_key="k", base_url=GATEWAY, batch_route="native")
+    assert native.batch_output_sources("b1", {})[0][1] == [f"{GATEWAY}/v1/messages/batches/b1/results"]
+    assert "--batch-route portkey" in native._retry_hint() and gw._retry_hint() == ""
+    with pytest.raises(ValueError, match="batch_route"):
+        P(model=CLAUDE, api_key="k", batch_route="bogus")
+    with pytest.raises(ValueError, match="Anthropic batches only"):
+        PV.make_provider("openai", GPT, batch_route="portkey")
+    assert PV.make_provider("openai", GPT, batch_route="auto").name == "openai"
+    assert PV.make_provider(None, CLAUDE, batch_route="portkey").batch_route == "portkey"
+
+    done = P.batch_done
+    assert done({"processing_status": "ended"}) and not done({"processing_status": "in_progress"})
+    # Anthropic's own status wins when both are present
+    assert not done({"processing_status": "in_progress", "status": "completed"})
+    for st in ("completed", "ended", "failed", "expired", "cancelled"):
+        assert done({"status": st}), st
+    assert not done({"status": "in_progress", "request_counts": {"total": 5, "completed": 4}})
+    assert done({"status": None, "request_counts": {"total": 5, "completed": 4, "failed": 1}})
+    assert not done({"status": None, "request_counts": {"total": 0}}) and not done({})
+    assert direct.batch_problem({"status": "expired"}) == "batch expired"
+    assert direct.batch_problem({"status": "completed"}) is None
+    assert direct.batch_problem({"processing_status": "ended"}) is None
+
+
+def test_a_download_with_no_result_never_marks_the_batch_collected(build, portkey_env):
+    """A gateway answering 200 with nothing (or with an error object) must not
+    make the next run resubmit a batch that was paid for."""
+    n = _n_origins(build)
+    wire = PortkeyWire(n)
+    run_dir = _run_dir(build, CLAUDE)
+    saved = run_dir / "batch_output__msgbatch_1.jsonl"
+    for body, why in ((b"", "holds no result at all"),
+                      (json.dumps(PORTKEY_500).encode(), "could not be matched")):
+        wire.output_body = body
+        with pytest.raises(SystemExit, match=why):
+            R.run(_cfg(build, mode="batch"), wire.provider)
+        b = _batch_entry(run_dir)
+        assert not b["collected"] and b["collect_blocked"]["n_results"] == 0
+        assert saved.read_bytes() == body and len(wire.submits) == 1
+        with pytest.raises(SystemExit, match=why):                     # a rerun: still no resubmit,
+            R.run(_cfg(build, mode="batch"), wire.provider)            # and no second download
+        assert len(wire.submits) == 1
+        saved.rename(saved.with_name(saved.name + f".bad{len(body)}"))  # kept, set aside by hand
+    assert wire.count("/output") == 2
+    wire.output_body = None                                 # the real results, fetched again
+    s = R.run(_cfg(build, mode="batch"), wire.provider)
+    assert s["answered"] == n and len(wire.submits) == 1 and _batch_entry(run_dir)["collected"]
+
+
+# ---------------------------------------------------------------------------
+# batch bookkeeping: lines that are not a result of this run
+# ---------------------------------------------------------------------------
+def test_stray_batch_lines_are_kept_counted_and_do_not_block_a_complete_batch(build, capsys):
+    wire = AnthropicBatchWire()
+    wire.extra = (b"<html>upstream hiccup</html>\n"
+                  + json.dumps(_msg_line("someone-elses-request")).encode() + b"\n")
+    n = _n_origins(build)
+    s = R.run(_cfg(build, mode="batch"), wire.provider)
+    run_dir = _run_dir(build, CLAUDE)
+    assert s["answered"] == n and s["batches_collected"] == 1
+    assert (s["batch_non_json_lines"], s["batch_unknown_custom_id"]) == (1, 1)
+    b = _batch_entry(run_dir)
+    assert b["collected"] and (b["n_non_json_lines"], b["n_unknown_custom_id"]) == (1, 1)
+    assert b["results_url"].endswith("/msgbatch_1/results")
+    saved = (run_dir / "batch_output__msgbatch_1.jsonl").read_bytes()
+    assert saved == wire.served["msgbatch_1"] and saved.endswith(wire.extra)   # still in the file
+    assert len(_raw(run_dir)) == len(_resp(run_dir)) == n
+    out = capsys.readouterr().out
+    assert "1 not JSON, 1 with an unknown custom_id" in out
+    R.run(_cfg(build, mode="batch"), wire.provider)
+    assert len(wire.submits) == 1
+
+
+# ---------------------------------------------------------------------------
+# the complete usage object and the ids are in the raw archive
+# ---------------------------------------------------------------------------
+def test_full_usage_and_ids_are_kept_and_reasoning_tokens_surfaced(build, capsys):
+    from proforma20q.llm.cli import _print_cost
+    usage = {"prompt_tokens": 1000, "completion_tokens": 2000, "total_tokens": 3000,
+             "prompt_tokens_details": {"cached_tokens": 400, "audio_tokens": 0},
+             "completion_tokens_details": {"reasoning_tokens": 1536, "audio_tokens": 0,
+                                           "accepted_prediction_tokens": 0}}
+
+    def respond(i, req):
+        return {**chat_body(), "id": f"chatcmpl-{i}", "system_fingerprint": "fp_abc",
+                "service_tier": "default", "usage": usage}
+
+    n = _n_origins(build)
+    R.run(_cfg(build, mode="sync"), openai_sync(respond))
+    run_dir = _run_dir(build, GPT)
+    recs, raws = _resp(run_dir), _raw(run_dir)
+    for i, (rec, raw) in enumerate(zip(recs, raws), 1):
+        assert raw["raw"] == respond(i, None)                          # the whole body, as received
+        assert raw["raw"]["usage"] == usage and raw["raw"]["id"] == f"chatcmpl-{i}"
+        assert rec["usage"] == {"input_tokens": 600, "output_tokens": 2000,
+                                "cache_creation_input_tokens": 0, "cache_read_input_tokens": 400,
+                                "reasoning_tokens": 1536}
+    cost = summarize_cost(recs, "gpt-5.5")
+    assert cost["reasoning_tokens"] == 1536 * n and cost["reasoning_tokens_calls"] == n
+    assert "reasoning_tokens" not in cost["tokens"]
+    bare = [{**r, "usage": {k: v for k, v in r["usage"].items() if k != "reasoning_tokens"}}
+            for r in recs]
+    plain = summarize_cost(bare, "gpt-5.5")
+    assert plain["reasoning_tokens"] is None and plain["cost_usd"] == cost["cost_usd"] > 0
+    _print_cost(cost)
+    assert f"reasoning tokens: {1536 * n:,}" in capsys.readouterr().out
+    _print_cost(plain)
+    assert "reasoning tokens" not in capsys.readouterr().out
+
+    # the Responses API spelling; a body without the detail keeps the four counters only
+    resp = PV.OpenAIProvider(model=GPT, api_key="k", api_mode="responses")
+    c = resp.parse_body("a", {"status": "completed", "output": [{"type": "message", "content": [
+        {"type": "output_text", "text": "Q1: a=1"}]}], "usage": {
+            "input_tokens": 10, "output_tokens": 50, "output_tokens_details": {"reasoning_tokens": 32}}})
+    assert c.usage["reasoning_tokens"] == 32 and c.usage["output_tokens"] == 50
+    assert set(resp.parse_body("a", chat_body()).usage) == {
+        "input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"}
+    # a thinking block's signature and the message id survive in a batch's raw record
+    line = _msg_line("x")
+    assert line["result"]["message"]["content"][0]["signature"] == "s"
+    assert line["result"]["message"]["id"] == "msg_1"                  # asserted verbatim above

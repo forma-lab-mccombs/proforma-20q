@@ -272,6 +272,48 @@ def test_cli_score_end_to_end(build, capsys):
     assert "no rate for" in out
 
 
+def test_cli_score_refuses_two_forecasts_under_one_name(build, capsys):
+    """A --compare file named like a baseline (or like another --compare file)
+    used to replace it on the leaderboard without a word."""
+    import shutil
+
+    from proforma20q.cli import main
+    pdir, _tup, _s, sp, tmp = build
+    R.run(_cfg(build, mode="sync"), FakeProvider())
+    _synthetic_truth(build)
+    base = ["llm", "score", "--model", MODEL, "--out", str(tmp / "runs"), "--sample", str(sp),
+            "--processed", str(pdir), "--tag", TAG]
+    assert main(base) == 0
+    run_dir = R.run_dir_for(tmp / "runs", "unstructured", MODEL)
+    own = next(run_dir.glob("*__predictions.parquet"))
+    report = run_dir / "score_report.json"
+    for d in ("baselines", "mine", "theirs"):
+        (tmp / d).mkdir()
+        shutil.copy(own, tmp / d / "naive__predictions.parquet")
+    capsys.readouterr()
+
+    def refused(extra):
+        report.unlink(missing_ok=True)
+        assert main(base + extra) == 2
+        err = capsys.readouterr().err
+        assert "both named 'naive'" in err and "nothing was scored" in err
+        assert not report.exists()
+
+    baselines = ["--against", "baselines", "--baseline-dir", str(tmp / "baselines")]
+    refused(["--compare", str(tmp / "mine" / "naive__predictions.parquet")] + baselines)
+    refused(["--compare", str(tmp / "mine" / "naive__predictions.parquet"),
+             str(tmp / "theirs" / "naive__predictions.parquet")])
+    # distinct names still score together
+    assert main(base + baselines) == 0
+    models = {r["model"] for r in json.loads(report.read_text())["leaderboard"]}
+    assert "naive" in models and len(models) == 2
+    # the run's own name is protected too
+    shutil.copy(own, tmp / "mine" / own.name)
+    report.unlink()
+    assert main(base + ["--compare", str(tmp / "mine" / own.name)]) == 2
+    assert "both named" in capsys.readouterr().err and not report.exists()
+
+
 def test_cli_prompts_and_dry_run(build, capsys):
     from proforma20q.cli import main
     pdir, _tup, _s, sp, tmp = build
