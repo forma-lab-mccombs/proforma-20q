@@ -32,10 +32,25 @@ proforma20q baselines --which naive,fade
 
 **The Forma model is not included** — it is released separately.
 
+## Camera-ready and paper-submission builds
+
+Two builds of the benchmark appear in these docs.
+
+- **The camera-ready build** is the canonical one: the 1970–2024 panel,
+  untrimmed (no [CRSP link filter](building.md#no-crsp-link-filter)), built
+  against the published regularization statistics. `checksums.json`, the
+  drift statistics, the Full-sample mask and the default `--tag` all describe
+  it, and the Full track is scored on it.
+- **The paper-submission build** is the earlier build used by the version of
+  the paper first submitted. Some measurements quoted here were taken on it
+  (the download time, the linear-family timings), and the paper's three LLM
+  entries were elicited on its LLM sample and then re-scored on the
+  camera-ready build ([details](evaluating-an-llm.md#entering-the-llm-track)).
+
 ## Reproducing the canonical build
 
 Compustat is **revised over time**, so a fresh WRDS pull today will not be
-bit-identical to the canonical snapshot.
+bit-identical to the canonical snapshot (the camera-ready build).
 
 > **Bit-for-bit md5 equality with `checksums.json` is not achievable, and is not
 > the target.** Three independent reasons, none removable by pinning
@@ -46,11 +61,15 @@ bit-identical to the canonical snapshot.
 > file md5s and per-column hashes are position-sensitive; and Compustat is
 > revised. **The supported check is the drift report below.**
 
-1. **Pin the environment.** For a rebuild against pinned dependencies:
+1. **Pin the environment.** For a rebuild against pinned dependencies, install
+   the pins and then the package under them, from the root of your clone:
    ```bash
    pip install -r requirements-lock.txt
+   pip install -e '.[wrds,data,dev]' -c requirements-lock.txt
    ```
-   It pins the **direct** dependencies (no hashes; transitive deps float), so two
+   The first line alone installs no `proforma20q` command; the second without
+   `-c` can pull newer releases than the pins.
+   The lockfile pins the **direct** dependencies (no hashes; transitive deps float), so two
    people on the same Compustat vintage get the same numbers. It is *not* the
    environment that produced the canonical artifacts — see the file's own header.
 2. **Pin the query.** The exact WRDS SQL lives in `src/proforma20q/download.py`;
@@ -81,16 +100,35 @@ bit-identical to the canonical snapshot.
    proforma20q report-drift                       # vs the published statistics
    proforma20q report-drift --reference <dir>     # vs a build you already trust
    ```
-   For each artifact it reports the row-count delta and the worst per-column
-   move in mean, sd and coverage, then returns **PASS/FAIL** against documented
-   thresholds and **exits non-zero on FAIL**.
+   It first prints the build's provenance, including the `target space :`
+   line ([what it records](building.md#running-the-build)). For each artifact
+   it then reports the row-count delta and the worst per-column move in mean,
+   sd and coverage, and gives a verdict against documented thresholds. The exit
+   code is the verdict (`build --report-drift` returns the same codes):
+
+   | exit | verdict | meaning |
+   |:-:|---|---|
+   | `0` | PASS | every view that was built is inside the thresholds |
+   | `1` | FAIL | drift beyond a threshold, an artifact missing from a view that was built, a view whose build call did not finish (`incomplete`), or an id-map mismatch. A definite failure is FAIL even when the canonical statistics could not be fetched; the reason they could not is printed as a note |
+   | `2` | NOT COMPARED | nothing was compared: no build present, a tag the reference does not describe, no tabular view, or a reference with nothing comparable. A missing precondition, not a verdict on the build |
+   | `3` | NOT VERIFIED | the canonical statistics could not be fetched (network, gate, HTTP error) or do not apply to this build, and nothing has definitely failed |
+
+   Only the views that were built are judged. After a tabular-only build the
+   tuple view is listed as `not built` and the verdict reads `PASS (tabular
+   view only)`; see [On a machine with less memory](building.md#on-a-machine-with-less-memory).
 
    > If the canonical statistics cannot be fetched, the verdict is **NOT
-   > VERIFIED** and the command **exits non-zero**. It never degrades to a pass
+   > VERIFIED** and the command exits 3, unless something has definitely
+   > failed (then FAIL, exit 1). A network failure is named as the reason. It never degrades to a pass
    > or a quietly skipped step: the promise is *verified by published
    > checksums*, so an unreachable reference means unverified, and a check the
-   > user believes ran but did not is worse than no check. `--reference <dir>`
-   > computes its statistics locally and needs no gate.
+   > user believes ran but did not is worse than no check.
+   >
+   > `--reference <dir>` computes its statistics locally and needs no gate, but
+   > its verdict is relative to that build and is labelled so
+   > (`VERDICT: PASS -- relative to a local reference, not the published
+   > canonical statistics`). It is not verification against the published
+   > statistics and does not replace this check.
 
    It also checks the build's
    [id maps](building.md#if-you-train-on-the-tuple-view-the-id-maps) against the pinned
@@ -127,9 +165,15 @@ bit-identical to the canonical snapshot.
    > and never decides pass/fail.
 
 **Definition of done for a reproduction:** a fresh machine + WRDS login →
-`build --reg-stats canonical` completes → `report-drift` returns **PASS** (exit
-0) → `evaluate` on the shipped baseline forecasts reproduces the published
-naive / fade / ElasticNet numbers on the Full-sample mask.
+`build --reg-stats canonical` completes (both views) → `report-drift` prints
+`target space : CANONICAL` and returns **PASS** (exit 0; exit 1, 2 or 3 is a
+result to report, not to fix) → `proforma20q baselines --which naive,fade`
+regenerates the two cheap baselines → `evaluate` on the Full-sample mask
+reproduces their published numbers (naive −0.040, fade 0.201; see the table
+under [the pooled tables](#reproducing-the-papers-pooled-tables)). No baseline
+forecasts are shipped. The published ElasticNet number was scored on the
+research pipeline's forecast; regenerating it with `--which elasticnet` takes
+hours ([costs](#reference-baselines)).
 
 ## Reproducing the paper's pooled tables
 
@@ -155,7 +199,7 @@ your vintage**:
 
 | form | matches by | survives vintage drift? |
 |---|---|---|
-| grid-aligned bit array (`.npy`, `np.packbits` of the canonical cell order — no firm identifiers) | **position** | **not alone** — it is a bitmap over an exact 395,535-row set; pair it with the canonical row index below |
+| grid-aligned bit array (`.npy`, `np.packbits` of the canonical cell order — no firm identifiers) | **position** | **not alone** — it is a bitmap over an exact 395,535-row set; `evaluate` refuses it on its own (exit 2) unless you pass the row index below, or `--mask-is-grid-aligned` to assert that your truth file is row-for-row the canonical one |
 | bit array **+ `--grid-rows`** (the published row index) | **value** | **yes** — the bitmap is realigned onto your grid by `(firm, origin)` |
 | keys table (`firm, target, origin, horizon`) | **value** | **yes** — but building it needs the canonical `tabular_test`, which is not published |
 
@@ -172,7 +216,10 @@ python scripts/download_artifacts.py --out data/artifacts \
 
 That downloads both files the command above needs. Without `--grid-rows` the bitmap
 would be applied by row position, which is only right if your `tabular_test` is
-row-identical to the canonical one. It will not be: Compustat is revised, so a
+row-identical to the canonical one; `evaluate` does that only when you assert
+it with `--mask-is-grid-aligned`, and can check nothing but the mask's size.
+Your build will not be row-identical: this package writes rows in a different
+order, and Compustat is revised, so a
 fresh pull drifts. **Pass the canonical row index alongside it and the
 bitmap works anyway** — the index came down with the same command
 ([`data/artifacts/full_sample_grid_rows.parquet`](data-and-licensing.md#data--artifacts), 2.0 MB):
@@ -235,10 +282,10 @@ command; see the memory note under
 
 **Sub-sample analysis.** The same flag scores any narrower pool — e.g. a mask
 intersected with a model that only covers 25 targets (the paper's GBM column,
-127.2 M cells) or a fixed-budget origin subsample (the LLM column, 2.16 M cells).
-Those masks are *not* part of standard scoring; they are examples of the
-sub-sample analyses the package enables for entrants with structural or budgetary
-coverage limits.
+127.2 M cells). Such masks are *not* part of standard scoring; they are examples
+of the sub-sample analyses the package enables for entrants with structural or
+budgetary coverage limits. The LLM track has its own sample and scoring
+command: see [Evaluating an LLM](evaluating-an-llm.md).
 
 ## Scoring from Python
 
@@ -254,10 +301,25 @@ result = evaluate_forecasts({"mine": "my_forecasts.parquet"}, truth)
 print(result.leaderboard("r2"))
 ```
 
+`evaluate_forecasts` takes the CLI's options as keywords (`sample_mask=`,
+`grid_rows=`, `min_common_share=`). One default differs from the CLI: with a
+`.npy` mask and no `grid_rows`, `mask_is_grid_aligned=None` applies it by row
+position and records a warning on the result, where the CLI refuses; pass
+`False` to refuse (`SampleMaskError`) or `True` to assert row identity. The
+result carries what the CLI prints: `result.sample_line()`,
+`result.report_lines()` (sample, per-model coverage, warnings),
+`result.sample`, `result.models` and `result.warnings`. An unreadable forecast
+raises `ForecastReadError`.
+
 `proforma20q.build.build` and `proforma20q.baselines.run_baselines` are the
 library entry points for `build` and `baselines`.
 
 ## Probabilistic track status
+
+The leaderboard accepts **point forecasts only** for now; quantile and density
+submissions are not accepted yet. `evaluate` already scores a `sigma` column
+when you supply one ([density family](../SUBMISSION.md#density-family)), and
+those numbers are for your own analysis.
 
 The point-forecast metrics (R²/MAE/MSE) and the single-family NLL/CRPS/calibration
 metrics are final. Mixture NLL, PIT histograms, and Diebold–Mariano tests are
