@@ -13,6 +13,13 @@ results/
 *.npy
 # LLM-track response archives log prompts that carry firm values.
 *.jsonl
+# ...and what else a run directory holds if --out points inside the clone: a
+# download in progress, the files `--overwrite` moved aside (`responses.jsonl.<stamp>.bak`),
+# the dry-run example request (it carries one prompt), and the run's lock.
+*.jsonl.part
+*.jsonl.*.bak
+dry_run_request.json
+run.lock
 
 # ...except the tiny SYNTHETIC example artifacts, which are safe to commit.
 !examples/*.parquet

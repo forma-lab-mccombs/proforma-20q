@@ -25,7 +25,7 @@ Ported from the paper's research harness (the companion ``forma-release`` reposi
 
 Nothing here needs network access or an API key until ``run`` is invoked
 without ``--dry-run``. The provider SDK / HTTP client are optional extras
-(``pip install proforma-20q[llm]``) imported lazily.
+(``pip install -e '.[llm]'``, run from the repository root) imported lazily.
 
 No firm identifiers, origin lists or values ship with this package: the sample
 is regenerated from the user's own build and checked against a pinned

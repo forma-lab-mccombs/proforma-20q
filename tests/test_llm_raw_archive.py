@@ -951,7 +951,9 @@ def test_header_env_errors_are_clear_and_never_echo_a_value(build, monkeypatch, 
     for extra in (["--mode", "sync"], ["--mode", "batch"], ["--dry-run"], ["--limit", "0"]):
         assert main(base + env_flag + extra) == 2
         err = capsys.readouterr().err
-        assert "'x-portkey-api-key'" in err and "is not set" in err and "Traceback" not in err
+        # only the argument's position: not even the header name is repeated
+        assert "--header-env argument 1" in err and "is not set" in err and "Traceback" not in err
+        assert "x-portkey-api-key" not in err
         assert "PORTKEY_API_KEY" not in err                 # what follows '=' is never repeated
     assert not run_dir.exists()
 
@@ -987,6 +989,9 @@ def test_header_env_errors_are_clear_and_never_echo_a_value(build, monkeypatch, 
 
 # A credential made only of [A-Za-z0-9_] looks exactly like a variable name.
 SENTINEL = "SentinelKey_9f8e7d6c5b4a3210_ZYXW"
+# A short or hyphenated one looks exactly like a header name (and passes
+# plausible_header_name), so it is never echoed either.
+SHORT_KEY = "pk-AbC123xyz789DEFghi"
 
 
 @pytest.mark.parametrize("model", [GPT, CLAUDE])
@@ -1001,18 +1006,36 @@ def test_a_credential_typed_as_the_header_env_value_never_reaches_disk_or_output
     forms = (f"x-portkey-api-key={SENTINEL}",        # the key where the variable name belongs
              f"x-portkey-api-key: {SENTINEL}",       # --header syntax given to --header-env
              SENTINEL,                               # the bare key
-             f"{SENTINEL[:6]}:{SENTINEL}=PORTKEY_API_KEY")   # garbage before the '='
+             f"{SENTINEL[:6]}:{SENTINEL}=PORTKEY_API_KEY",   # garbage before the '='
+             f"{SHORT_KEY}=x-portkey-api-key",       # short hyphenated key, sides swapped
+             f"{SHORT_KEY}=UNSET_VARIABLE_NAME",     # ... and with a well-formed variable name
+             f"{SHORT_KEY}={SHORT_KEY}")             # ... and on both sides
     for form in forms:
         for extra in (["--dry-run"], ["--limit", "0"], ["--mode", "sync"], ["--mode", "batch"],
                       ["--mode", "batch", "--no-wait"]):
             rc = main(base + ["--header-env", form] + extra)
             io = capsys.readouterr()
             assert rc == 2, (form, extra)
-            assert SENTINEL not in io.out and SENTINEL not in io.err, (form, extra)
+            for secret in (SENTINEL, SHORT_KEY):
+                assert secret not in io.out and secret not in io.err, (form, extra)
             assert "--header-env" in io.err and "ERROR" in io.err
+            assert "--header-env argument 1" in io.err, (form, extra)   # the position, only
+    # the other errors name the position too, not the header
+    monkeypatch.delenv("UNSET_VARIABLE_NAME", raising=False)
+    for kw in (dict(header_env=[f"{SHORT_KEY}=UNSET_VARIABLE_NAME"]),                 # unset
+               dict(header_env=[f"{SHORT_KEY}=PORTKEY_API_KEY"], extra_headers=[f"{SHORT_KEY}: v"])):
+        with pytest.raises(ValueError) as ei:                                         # both flags
+            PV.make_provider(None, model, base_url="https://gw.example", **kw)
+        assert SHORT_KEY not in str(ei.value) and "--header-env argument 1" in str(ei.value)
+    monkeypatch.setenv("PORTKEY_API_KEY", "abc12")
+    with pytest.raises(ValueError, match="shorter than 8") as ei:                     # too short
+        PV.make_provider(None, model, header_env=[f"{SHORT_KEY}=PORTKEY_API_KEY"])
+    assert SHORT_KEY not in str(ei.value) and "--header-env argument 1" in str(ei.value)
+    monkeypatch.setenv("PORTKEY_API_KEY", ENV["PORTKEY_API_KEY"])
     files = [f for f in (tmp / "runs").rglob("*") if f.is_file()] if (tmp / "runs").exists() else []
     for f in files:
-        assert SENTINEL.encode() not in f.read_bytes(), f.name
+        for secret in (SENTINEL, SHORT_KEY):
+            assert secret.encode() not in f.read_bytes(), f.name
     # a key in the variable-name position that happens to be SET is no longer a
     # name: it is never recorded either way (it IS sent, as asked)
     monkeypatch.setenv(SENTINEL, "pk-value-of-the-odd-variable")

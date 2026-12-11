@@ -211,7 +211,7 @@ bare `proforma20q baselines` runs all four, `linear` included; see
 | [docs/dollar-forecasts.md](docs/dollar-forecasts.md) | Submitting a model that forecasts in dollars: the conversion rule, the helper, and the mistakes that score silently. |
 | [docs/building.md](docs/building.md) | WRDS access and authentication, build costs, the `--reg-stats` flag that changes your ground truth, the tuple-view id maps, and the task definition files. |
 | [docs/reproducing.md](docs/reproducing.md) | The reference baselines, checking your build with `report-drift`, and reproducing the paper's pooled tables. |
-| [docs/evaluating-an-llm.md](docs/evaluating-an-llm.md) | Running and scoring a new LLM with `proforma20q llm` and your own API key: sampling, costs, reasoning effort, and how new entries enter the LLM track. |
+| [docs/evaluating-an-llm.md](docs/evaluating-an-llm.md) | Running and scoring a new LLM with `proforma20q llm` and your own API key: sampling, costs, reasoning effort, gateways and batch options, what a run keeps and when it stops, and how new entries enter the LLM track. |
 | [docs/data-and-licensing.md](docs/data-and-licensing.md) | Why code and data are licensed separately, what the data licences require, every released artifact with its md5, the calibration series, and the dollar-space forecasts. |
 | [docs/release_documentation.pdf](docs/release_documentation.pdf) | Full technical documentation: **A** data pipeline, **B** model and competitor specifications, **C** the LLM protocol and prompts. |
 | [AGENTS.md](AGENTS.md) | Rules for running the benchmark unattended. |
