@@ -5,8 +5,12 @@
     proforma20q llm run     --sample FILE --model ID [--dry-run] [--mode batch|sync]
     proforma20q llm score   --sample FILE --model ID [--compare F ...] [--against baselines]
     proforma20q llm cost    --model ID [--rates rates.yaml]
+    proforma20q llm reparse --run-dir DIR [--all] [--resend-unparsed]   # re-extract from raw_responses.jsonl
 
 Only ``run`` without ``--dry-run`` makes network calls (and spends money).
+Everything a provider returns is kept verbatim in the run directory
+(``raw_responses.jsonl``, ``batch_output__<id>.jsonl``); ``reparse`` re-reads
+it offline after a parser fix.
 """
 from __future__ import annotations
 
@@ -93,6 +97,7 @@ def _provider(args):
 
 
 def cmd_run(args) -> int:
+    from .archive import ArchiveError
     from .providers import ProviderError
     from .run import RunConfig, run
     try:
@@ -116,7 +121,31 @@ def cmd_run(args) -> int:
         print("  Nothing was billed for the request that failed; rerun the same command once "
               "fixed (answered origins are kept).", file=sys.stderr)
         return 2
+    except ArchiveError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        print("  A provider response could not be written to disk, so the run stopped instead "
+              "of sending\n  more requests it could not archive. Free the disk / fix the path "
+              "and rerun the same command.", file=sys.stderr)
+        return 1
     return 0
+
+
+def cmd_reparse(args) -> int:
+    if not _need_run_dir(args):
+        return 2
+    from .archive import RAW_RESPONSES
+    from .run import RUN_META, reparse, run_dir_for
+    run_dir = Path(args.run_dir) if args.run_dir else run_dir_for(args.out, args.prompt_version,
+                                                                  args.model)
+    if not (run_dir / RUN_META).exists():
+        print(f"No run found at {run_dir} (missing {RUN_META}).", file=sys.stderr)
+        return 2
+    if not (run_dir / RAW_RESPONSES).exists():
+        print(f"{run_dir} has no {RAW_RESPONSES} (a run made before raw payloads were "
+              "archived): nothing to re-extract.")
+        return 0
+    out = reparse(run_dir, everything=args.all, resend_unparsed=args.resend_unparsed)
+    return 1 if out["still_unparsed"] else 0
 
 
 def _need_run_dir(args) -> bool:
@@ -315,3 +344,19 @@ def add_llm_parser(sub) -> None:
     co.add_argument("--mode", choices=["batch", "sync"], default="batch",
                     help="pricing when the run has no run_meta.json")
     co.set_defaults(func=cmd_cost)
+
+    rp = lsub.add_parser(
+        "reparse",
+        help="re-extract a run's replies from raw_responses.jsonl (no API call, no key)",
+        description="Re-read the verbatim provider payloads of a run with the current parser "
+                    "and append the result to responses.jsonl. Use after a parser fix, when "
+                    "`llm run` / `llm score` reported answered-but-unparsed origins. Makes no "
+                    "API call and deletes nothing. Exit 1 while any origin is still unparsed.")
+    _run_dir_args(rp, need_model=False)
+    rp.add_argument("--all", action="store_true",
+                    help="re-extract every origin that has a raw payload, not only the "
+                         "unparsed ones (appends a record where the extracted fields changed)")
+    rp.add_argument("--resend-unparsed", action="store_true",
+                    help="after inspecting the raw payloads: release origins the parser still "
+                         "cannot read, so the next run sends them again (they are billed again)")
+    rp.set_defaults(func=cmd_reparse)

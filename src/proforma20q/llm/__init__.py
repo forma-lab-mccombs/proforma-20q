@@ -13,7 +13,11 @@ Ported from the paper's research harness (the companion ``forma-release`` reposi
 * :mod:`.providers` -- Anthropic and OpenAI adapters (sync and native batch),
   using the caller's own API key.
 * :mod:`.run`     -- the resumable runner (append-only response archive,
-  batch sidecar, run metadata).
+  batch sidecar, run metadata) and ``reparse``, which re-extracts a run from
+  its raw payloads without calling an API.
+* :mod:`.archive` -- the durable files of a run directory: every provider
+  response is kept verbatim (``raw_responses.jsonl``, saved batch outputs)
+  before anything is extracted from it; nothing is ever deleted.
 * :mod:`.score`   -- responses -> standard forecast parquet in the regularized
   target space -> :func:`proforma20q.evaluate.evaluate_forecasts`.
 * :mod:`.cost`    -- dollar cost from recorded usage with an overridable rate

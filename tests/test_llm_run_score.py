@@ -66,11 +66,29 @@ class FakeProvider(AnthropicProvider):
     def batch_problem(self, status):
         return self.problem
 
-    def iter_batch_results(self, status):
+    def download_batch_outputs(self, batch_id, status, run_dir):
+        """The runner saves a batch's output to disk and parses the saved
+        file: write it as a real Message Batches results file."""
         if self.problem:
-            return
-        for cid in self.submitted[int(status["id"][1:]) - 1]:
-            yield self._completion(cid)
+            return []
+        from pathlib import Path
+
+        from proforma20q.llm.providers import batch_file_name
+        self.downloads = getattr(self, "downloads", 0) + 1
+        name = batch_file_name("output", batch_id)
+        lines = [json.dumps(self._batch_line(cid))
+                 for cid in self.submitted[int(batch_id[1:]) - 1]]
+        (Path(run_dir) / name).write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return [name]
+
+    def _batch_line(self, cid):
+        c = self._completion(cid)
+        if c.text is None:
+            return {"custom_id": cid, "result": {"type": "errored", "error": {
+                "type": "error", "error": {"type": "overloaded_error", "message": c.error}}}}
+        return {"custom_id": cid, "result": {"type": "succeeded", "message": {
+            "content": [{"type": "text", "text": c.text}], "stop_reason": c.stop_reason,
+            "usage": c.usage}}}
 
 
 @pytest.fixture()

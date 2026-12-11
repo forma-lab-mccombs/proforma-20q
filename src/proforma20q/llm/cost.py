@@ -105,17 +105,21 @@ def summarize_cost(records: list[dict], model: str, *, batch: bool | None = None
     tok_by = {"batch": defaultdict(int), "list": defaultdict(int)}
     n_calls = 0
     near_cap = 0
-    seen: set = set()
-    for rec in records:
-        u = rec.get("usage")
-        if not u:
+    # One billed call per provider response. Records of the same response --
+    # the same raw_id (an `llm reparse` record supersedes the one it re-read),
+    # or the same (batch, origin) collected twice -- count once; the LAST
+    # record wins, since a re-extraction may have read the usage correctly.
+    calls: dict = {}
+    for i, rec in enumerate(records):
+        if not rec.get("usage"):
             continue
         bid = rec.get("batch_id")
-        if bid:
-            key = (bid, rec.get("custom_id"))
-            if key in seen:
-                continue                       # the same batch result collected twice
-            seen.add(key)
+        key = (("raw", rec["raw_id"]) if rec.get("raw_id")
+               else ("batch", bid, rec.get("custom_id")) if bid else ("record", i))
+        calls[key] = rec
+    for rec in calls.values():
+        u = rec["usage"]
+        bid = rec.get("batch_id")
         kind = "batch" if (bid or ("batch_id" not in rec and batch)) else "list"
         n_calls += 1
         for k in USAGE_KEYS:

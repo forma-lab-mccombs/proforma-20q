@@ -157,7 +157,11 @@ def build_forecast(run_dir, processed, tag: str | None = None, sample_path=None,
             drops["unanswered"] = drops.get("unanswered", 0) + 1
             continue
         if not rec.get("completion"):
-            why = "refusal" if rec.get("stop_reason") == "refusal" else "empty_completion"
+            # answered_unparsed: the provider replied, but in a shape the parser
+            # could not read. The reply is in raw_responses.jsonl; it is not
+            # re-sent and not scored until `llm reparse` recovers it.
+            why = ("refusal" if rec.get("stop_reason") == "refusal"
+                   else "answered_unparsed" if rec.get("unparsed") else "empty_completion")
             drops[why] = drops.get(why, 0) + 1
             continue
         if rec.get("stop_reason") in ("max_tokens", "length", "max_output_tokens"):
@@ -186,6 +190,9 @@ def build_forecast(run_dir, processed, tag: str | None = None, sample_path=None,
     if prompt_mismatch:
         print(f"  WARNING: {prompt_mismatch} answered origin(s) were prompted with a different "
               "user message than this build produces (different build or vintage?).")
+    if drops.get("answered_unparsed"):
+        from .run import warn_unparsed
+        warn_unparsed(drops["answered_unparsed"], run_dir)
     return df, report
 
 
