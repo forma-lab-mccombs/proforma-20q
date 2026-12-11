@@ -190,7 +190,7 @@ def cmd_evaluate(args) -> int:
     forecasts: dict[str, Path] = {}
     for f in args.forecasts:
         name = Path(f).stem.replace("__predictions", "")
-        if not Path(f).is_file():
+        if not Path(f).is_file() and not args.allow_missing:
             print(f"Forecast file not found: {f}", file=sys.stderr)
             return 2
         if name in forecasts:

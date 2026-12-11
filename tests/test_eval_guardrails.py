@@ -557,6 +557,13 @@ def test_f10_missing_forecast_file_exits_2(world, capsys):
     assert rc == 2
     assert "not found" in err and "nope.parquet" in err
 
+    # --allow-missing keeps meaning what it did: score the readable ones, and say so
+    rc, out, _ = _cli(capsys, "evaluate", world["fc_path"], world["tmp"] / "nope.parquet",
+                      "--truth", world["truth_path"], "--allow-missing")
+    assert rc == 0
+    assert "WARNING (allow_missing)" in out and "Scoring 2 forecast file(s)" in out
+    assert "Coverage by model" in out and "nope " not in out.split("Coverage by model")[1]
+
 
 def test_f10_library_error_is_still_a_runtime_error(world):
     with pytest.raises(RuntimeError, match="failed to read"):
