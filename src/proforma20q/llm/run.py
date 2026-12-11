@@ -844,6 +844,9 @@ def _resolve_stale(sc: dict, run_dir: Path, provider, cfg, scrub) -> None:
 
 
 ADOPT_MAX_AGE_AFTER_MARKER = pd.Timedelta(hours=24)
+# The marker's time is the local clock's, the batch's the provider's: a clock that runs
+# ahead must not make the right batch look older than its own submission.
+ADOPT_CLOCK_SKEW_TOLERANCE = pd.Timedelta(minutes=15)
 
 
 def _sibling_owner(run_dir: Path, bid: str) -> tuple[str | None, int]:
@@ -933,9 +936,11 @@ def _verify_adoption(provider, s: dict, bid: str, scrub, run_dir=None) -> None:
     else:
         if started.tzinfo is None:
             started = started.tz_localize("UTC")
-        within = started <= created <= started + ADOPT_MAX_AGE_AFTER_MARKER
+        within = (started - ADOPT_CLOCK_SKEW_TOLERANCE <= created
+                  <= started + ADOPT_MAX_AGE_AFTER_MARKER)
         compared.append(f"created {created.isoformat()}, the submission started "
-                        f"{started.isoformat()} (must be 0-24 h after)")
+                        f"{started.isoformat()} (must be between 15 minutes before and 24 hours "
+                        "after it started)")
         ok = ok and within
     print(f"  --adopt-batch {bid}: compared " + "; ".join(compared))
     if not ok:

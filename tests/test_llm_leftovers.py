@@ -83,11 +83,12 @@ def test_adopt_refuses_an_id_that_belongs_to_a_sibling_run_directory(build, caps
 
 
 @pytest.mark.parametrize("when, ok", [
-    (pd.Timedelta(hours=-1), False),               # created before this submission started
+    (pd.Timedelta(minutes=-16), False),            # earlier than the clock-skew tolerance
+    (pd.Timedelta(seconds=-30), True),             # local clock a little ahead: still adopted
     (pd.Timedelta(hours=25), False),               # created a day after it
     (pd.Timedelta(seconds=30), True),
     (pd.Timedelta(hours=23), True),
-], ids=["before", "after-24h", "just-after", "within-24h"])
+], ids=["16min-before", "30s-before", "after-24h", "just-after", "within-24h"])
 @pytest.mark.parametrize("fmt", ["iso", "unix"])
 def test_adopt_checks_the_creation_time_when_the_status_has_one(build, capsys, when, ok, fmt):
     wire, run_dir = _stale_run(build)
@@ -98,7 +99,7 @@ def test_adopt_checks_the_creation_time_when_the_status_has_one(build, capsys, w
     if ok:
         s = R.run(_cfg(build, mode="batch", adopt_batch="msgbatch_1"), wire.provider)
         assert s["answered"] == _n_origins(build) and wire.creates == 1
-        assert "must be 0-24 h after" in capsys.readouterr().out
+        assert "between 15 minutes before and 24 hours after" in capsys.readouterr().out
     else:
         with pytest.raises(SystemExit, match="does not match") as ei:
             R.run(_cfg(build, mode="batch", adopt_batch="msgbatch_1"), wire.provider)
