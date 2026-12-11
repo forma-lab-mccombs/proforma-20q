@@ -492,6 +492,21 @@ class Provider:
         """Where to look for a batch whose id was never saved."""
         return "the provider's batch list"
 
+    @staticmethod
+    def batch_processed_count(status: dict) -> int | None:
+        """How many requests a finished batch's status says were processed
+        (each of which has a result line): Anthropic's ``request_counts``
+        succeeded + errored + canceled + expired; the OpenAI / Portkey shape's
+        completed + failed. None when the status carries no counts."""
+        rc = status.get("request_counts") if isinstance(status, dict) else None
+        if not isinstance(rc, dict):
+            return None
+        anthropic = ("succeeded", "errored", "canceled", "expired")
+        keys = (anthropic if status.get("processing_status") is not None
+                or any(k in rc for k in anthropic) else ("completed", "failed"))
+        vals = [rc[k] for k in keys if isinstance(rc.get(k), int) and not isinstance(rc.get(k), bool)]
+        return sum(vals) if vals else None
+
     # -- secrets ---------------------------------------------------------------
     def secrets(self) -> list[str]:
         """Every credential value this provider sends, and nothing else: the
@@ -753,15 +768,21 @@ class Provider:
         batch's result files."""
         return []
 
-    def download_batch_outputs(self, batch_id: str, status: dict, run_dir) -> list[str]:
+    def download_batch_outputs(self, batch_id: str, status: dict, run_dir,
+                               suffix: str | None = None) -> list[str]:
         """Save every result file of a finished batch into ``run_dir``,
         verbatim, BEFORE anything is parsed; returns the file names. A file
-        that is already there is not downloaded again. ``batch_downloads``
-        then maps each downloaded file to the (redacted) URL that served it."""
+        that is already there is not downloaded again. ``suffix`` (e.g.
+        ``redownload1``) saves a second download of the same batch under a
+        new name (``batch_output__<id>.redownload1.jsonl``), never over the
+        first. ``batch_downloads`` then maps each downloaded file to the
+        (redacted) URL that served it."""
         names = []
         self.batch_downloads: dict[str, str] = {}
         self.batch_download_attempts: dict[str, list] = {}
         for name, urls in self.batch_output_sources(batch_id, status):
+            if suffix:
+                name = f"{name[:-len('.jsonl')]}.{suffix}.jsonl"
             dest = Path(run_dir) / name
             if not dest.exists():
                 try:

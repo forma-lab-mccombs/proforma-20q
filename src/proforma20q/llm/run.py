@@ -110,6 +110,10 @@ RUN_META = "run_meta.json"
 DRY_RUN_REQUEST = "dry_run_request.json"
 # Saved batch result files (and a download a killed process left unfinished).
 BATCH_FILE_GLOBS = ("batch_output__*.jsonl", "batch_errors__*.jsonl", "batch_*__*.jsonl.part")
+# A batch whose saved output holds fewer results than the provider reports
+# processed is downloaded again this many times (one per run, each to a new
+# file); after that the run stops and says so.
+MAX_REDOWNLOADS = 1
 
 # Run-meta keys that must agree for a resume to append to the same archive.
 IDENTITY_KEYS = ("provider", "model", "effort", "thinking", "max_tokens", "api_mode",
@@ -695,7 +699,27 @@ def _saved_outputs(run_dir: Path, b: dict) -> list[Path] | None:
 def _blocked_message(run_dir: Path, blocked: list[dict]) -> str:
     lines = [f"ERROR: {len(blocked)} batch(es) could not be fully accounted for:"]
     for b in blocked:
-        if b.get("problem") and not b["n_results"]:
+        inc = b.get("incomplete")
+        if inc:
+            seen = (f"the provider reports {inc['n_processed_reported']:,} request(s) processed"
+                    if inc["n_processed_reported"] is not None
+                    else "its status reports no counts")
+            lines.append(
+                f"    batch {b['batch_id']}: {seen}, but the saved output holds results for only "
+                f"{b['n_results']:,} of its {b['n_requests']:,} request(s) ("
+                + ", ".join(b["files"]) + "): the download is INCOMPLETE.\n"
+                "      The results that arrived were recorded; the missing origins are NOT "
+                "resubmitted (they may have been answered and billed).\n"
+                + ("      The next run downloads the results again, to a new file (the saved one "
+                   "is kept)." if inc["retry_next"] else
+                   f"      It is still incomplete after downloading again ({inc['redownloads']} "
+                   "more time(s)). Check the batch in the provider's (or gateway's) console;\n"
+                   "      the missing results may still be retrievable by hand. No further "
+                   "download is attempted.")
+                + ("" if inc["retry_next"] else
+                   f"\n      To give up on the missing origins (submitted and billed again): "
+                   f"--resubmit-failed-batch {b['batch_id']}"))
+        elif b.get("problem") and not b["n_results"]:
             lines.append(f"    batch {b['batch_id']}: the provider reports \"{b['problem']}\" and "
                          f"returned no result for any of its {b['n_requests']:,} request(s) ("
                          + (", ".join(b["files"]) or "no output file") + ")")
@@ -900,8 +924,27 @@ def _run_batch(provider, system_prompt, todo, by_id, archive, raw_archive, run_d
                 print(f"  batch {bid}: output saved to " + ", ".join(str(f) for f in files))
         else:
             problem = b.get("problem")
-            print(f"  batch {bid}: output already on disk ("
-                  + ", ".join(f.name for f in files) + "); parsing the saved file(s), no download")
+            short = b.get("short_download") or {}
+            if short and short.get("redownloads", 0) < MAX_REDOWNLOADS and b.get("final_status") \
+                    and bid not in release:
+                # The earlier download held fewer results than the provider
+                # reports processed: fetch the results again, to a NEW file
+                # (the earlier one is kept), and parse both.
+                k = short.get("redownloads", 0) + 1
+                print(f"  batch {bid}: the saved output was incomplete; downloading the results "
+                      f"again (attempt {k + 1}, to a new file; the earlier file is kept)")
+                names = provider.download_batch_outputs(bid, b["final_status"], run_dir,
+                                                        suffix=f"redownload{k}")
+                short["redownloads"] = k
+                b["output_files"] = list(dict.fromkeys(list(b["output_files"]) + names))
+                b.setdefault("redownloaded_at", []).append(_now())
+                if getattr(provider, "batch_download_attempts", None):
+                    b.setdefault("download_attempts", {}).update(provider.batch_download_attempts)
+                _save_sidecar(run_dir, sc, scrub)
+                files = [run_dir / n for n in b["output_files"]]
+            else:
+                print(f"  batch {bid}: output already on disk ("
+                      + ", ".join(f.name for f in files) + "); parsing the saved file(s), no download")
         res = _collect(provider, bid, files, by_id, archive, raw_archive)
         n_ok, n_err, n_unp = res["n_ok"], res["n_err"], len(res["unparsed"])
         b["n_succeeded"], b["n_errored"], b["n_unparsed"] = n_ok, n_err, n_unp
@@ -914,8 +957,25 @@ def _run_batch(provider, system_prompt, todo, by_id, archive, raw_archive, run_d
         out["batch_unknown_custom_id"] = out.get("batch_unknown_custom_id", 0) + len(res["unknown_id"])
         n_req = b.get("n_requests") or 0
         n_absent = n_req - res["n_results"] if n_req else None     # origins with no result line
+        # An incomplete download: the provider reports more requests processed
+        # than the saved output holds result lines for (or, when its status has
+        # no counts, origins have no line at all -- an errored / expired /
+        # canceled request has its own line, so it is not a gap). The missing
+        # origins may well have been answered and billed: never resubmit them
+        # on that evidence.
+        processed = provider.batch_processed_count(b.get("final_status") or {})
+        if processed is not None:
+            incomplete = processed > res["n_results"]
+        else:
+            incomplete = bool(n_absent and n_absent > 0)
+        b["n_processed_reported"] = processed
         blocked = ((n_bad and (n_absent is None or n_absent > 0))
-                   or (n_req and not res["n_results"]))
+                   or (n_req and not res["n_results"]) or incomplete)
+        short_info = None
+        if incomplete and res["n_results"] and not n_bad:
+            short_info = b.setdefault("short_download", {"redownloads": 0})
+            short_info.update({"n_results": res["n_results"], "n_processed_reported": processed,
+                               "n_requests": n_req, "at": _now()})
         if blocked and bid in release:
             # The user looked and gave up on this batch: its origins without an
             # answer become eligible for resubmission (billed again).
@@ -933,10 +993,16 @@ def _run_batch(provider, system_prompt, todo, by_id, archive, raw_archive, run_d
                                     "n_results": res["n_results"], "problem": problem,
                                     "at": _now()}
             _save_sidecar(run_dir, sc, scrub)
+            if short_info:
+                b["collect_blocked"]["incomplete_download"] = dict(short_info)
             out.setdefault("batches_blocked", []).append(
                 {"batch_id": bid, "n_unattributed": n_bad, "examples": res["unattributed"][:3],
                  "n_results": res["n_results"], "n_requests": n_req, "problem": problem,
-                 "files": [f.name for f in files]})
+                 "files": [f.name for f in files],
+                 "incomplete": ({"n_processed_reported": processed,
+                                 "redownloads": short_info["redownloads"],
+                                 "retry_next": short_info["redownloads"] < MAX_REDOWNLOADS}
+                                if short_info else None)})
             continue
         if n_bad:
             print(f"  WARNING: batch {bid}: {n_bad:,} line(s) of the saved output are not a result "

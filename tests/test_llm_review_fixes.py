@@ -475,3 +475,131 @@ def test_gpt_6_2_sol_rate():
                                                     1_000_000, "cache_read_input_tokens": 1_000_000}}],
                        "gpt-6.2-sol")
     assert c["cost_usd"] == pytest.approx(1.00 + 5.00 + 0.05)          # the Batch API column
+
+
+# ---------------------------------------------------------------------------
+# a partial download never makes the missing origins eligible for resubmission
+# ---------------------------------------------------------------------------
+class PartialWire(AnthropicBatchWire):
+    """Serves the first ``keep[k]`` result lines on the k-th download (None:
+    all of them), and a status whose counts are ``counts(n)`` (None: no
+    counts at all)."""
+
+    def __init__(self, keep=(None,), counts=lambda n: {"succeeded": n}, **kw):
+        super().__init__(**kw)
+        self.keep, self.counts = list(keep), counts
+
+    def handle(self, req):
+        path = req.url.path
+        if req.method == "GET" and path.endswith("/results"):
+            self.downloads += 1
+            ids = self.submits[int(path.split("/")[-2].split("_")[1]) - 1]
+            k = self.keep[min(self.downloads, len(self.keep)) - 1]
+            body = "".join(json.dumps(self.make_line(cid)) + "\n"
+                           for cid in (ids if k is None else ids[:k])).encode()
+            return httpx.Response(200, content=body)
+        if req.method == "GET" and "/v1/messages/batches/" in path:
+            bid = path.rsplit("/", 1)[1]
+            n = len(self.submits[int(bid.split("_")[1]) - 1])
+            st = {"id": bid, "processing_status": "ended",
+                  "results_url": f"https://api.anthropic.com/v1/messages/batches/{bid}/results"}
+            if self.counts(n) is not None:
+                st["request_counts"] = self.counts(n)
+            return httpx.Response(200, json=st)
+        return super().handle(req)
+
+
+def test_a_truncated_download_is_blocked_refetched_and_collected_once(build):
+    n = _n_origins(build)
+    wire = PartialWire(keep=(n - 5, None))
+    run_dir = _run_dir(build, CLAUDE)
+    with pytest.raises(SystemExit, match="INCOMPLETE") as ei:
+        R.run(_cfg(build, mode="batch"), wire.provider)
+    assert f"reports {n:,} request(s) processed" in str(ei.value)
+    assert "downloads the results again" in str(ei.value)
+    b = _batch_entry(run_dir)
+    assert not b["collected"] and b["short_download"]["n_results"] == n - 5
+    assert len(_resp(run_dir)) == n - 5                                # what arrived is kept
+    with pytest.raises(SystemExit, match="uncollected batch"):         # nothing resubmitted
+        R.run(_cfg(build, mode="sync"), wire.provider)
+    first = (run_dir / "batch_output__msgbatch_1.jsonl").read_bytes()
+    s = R.run(_cfg(build, mode="batch"), wire.provider)                # a second, complete download
+    assert s["answered"] == n and wire.downloads == 2 and len(wire.submits) == 1
+    assert (run_dir / "batch_output__msgbatch_1.jsonl").read_bytes() == first   # kept, not overwritten
+    assert (run_dir / "batch_output__msgbatch_1.redownload1.jsonl").exists()
+    recs = _resp(run_dir)
+    assert len(recs) == len({r["custom_id"] for r in recs}) == n        # each origin exactly once
+    assert _batch_entry(run_dir)["collected"]
+    R.run(_cfg(build, mode="batch"), wire.provider)
+    assert len(wire.submits) == 1 and wire.downloads == 2
+
+
+def test_a_download_that_stays_short_stops_until_released(build):
+    n = _n_origins(build)
+    wire = PartialWire(keep=(n - 5,))
+    run_dir = _run_dir(build, CLAUDE)
+    with pytest.raises(SystemExit, match="downloads the results again"):
+        R.run(_cfg(build, mode="batch"), wire.provider)
+    with pytest.raises(SystemExit, match="still incomplete after downloading again") as ei:
+        R.run(_cfg(build, mode="batch"), wire.provider)
+    assert "--resubmit-failed-batch msgbatch_1" in str(ei.value) and wire.downloads == 2
+    with pytest.raises(SystemExit, match="still incomplete"):          # no third download
+        R.run(_cfg(build, mode="batch"), wire.provider)
+    assert wire.downloads == 2 and len(wire.submits) == 1 and len(_resp(run_dir)) == n - 5
+    R.run(_cfg(build, mode="batch", resubmit_failed_batch=("msgbatch_1",)), wire.provider)
+    assert _batch_entry(run_dir)["collected"] and len(wire.submits) == 1
+    R.run(_cfg(build, mode="batch"), wire.provider)                    # only the 5 missing ones
+    assert len(wire.submits) == 2 and len(wire.submits[1]) == 5
+    assert set(wire.submits[1]).isdisjoint({r["custom_id"] for r in _resp(run_dir)[:n - 5]})
+
+
+def test_genuinely_expired_requests_are_collected_and_only_they_resubmitted(build):
+    expired = set()
+
+    def line(cid):
+        if cid in expired:
+            return {"custom_id": cid, "result": {"type": "expired"}}
+        return _msg_line(cid)
+    wire = PartialWire(make_line=line, counts=lambda n: {"succeeded": n - 2, "expired": 2,
+                                                         "errored": 0, "canceled": 0})
+    real = wire.handle
+
+    def handle(req):
+        if req.method == "POST" and req.url.path == "/v1/messages/batches" and not wire.submits:
+            ids = [r["custom_id"] for r in json.loads(req.content)["requests"]]
+            expired.update(ids[3:5])
+        return real(req)
+    wire.provider.http_client = _client(handle)
+    run_dir = _run_dir(build, CLAUDE)
+    s = R.run(_cfg(build, mode="batch", limit=10), wire.provider)
+    assert s["answered"] == 8 and _batch_entry(run_dir)["collected"]
+    expired_ids = set(expired)
+    assert len(expired_ids) == 2
+    expired.clear()
+    R.run(_cfg(build, mode="batch", limit=10), wire.provider)
+    assert len(wire.submits) == 2 and expired_ids <= set(wire.submits[1])
+    # none of the 8 answered origins is sent again
+    assert set(wire.submits[1]).isdisjoint(set(wire.submits[0]) - expired_ids)
+    assert expired_ids <= set(R.successful(_resp(run_dir)))
+
+
+def test_a_status_without_counts_and_a_short_file_is_blocked(build):
+    n = _n_origins(build)
+    wire = PartialWire(keep=(n - 3, n - 3), counts=lambda n: None)
+    run_dir = _run_dir(build, CLAUDE)
+    with pytest.raises(SystemExit, match="INCOMPLETE") as ei:
+        R.run(_cfg(build, mode="batch"), wire.provider)
+    assert "reports no counts" in str(ei.value)
+    assert not _batch_entry(run_dir)["collected"] and len(_resp(run_dir)) == n - 3
+    with pytest.raises(SystemExit, match="still incomplete"):
+        R.run(_cfg(build, mode="batch"), wire.provider)
+    assert len(wire.submits) == 1
+
+
+def test_processed_counts_from_each_status_shape():
+    f = PV.Provider.batch_processed_count
+    assert f({"processing_status": "ended", "request_counts": {
+        "processing": 0, "succeeded": 5, "errored": 1, "canceled": 2, "expired": 3}}) == 11
+    assert f({"status": "completed", "request_counts": {"total": 9, "completed": 7, "failed": 2}}) == 9
+    assert f({"status": None, "request_counts": {"total": 9, "completed": 4, "failed": 0}}) == 4
+    assert f({"status": "completed"}) is None and f({"request_counts": {}}) is None
