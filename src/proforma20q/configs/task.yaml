@@ -1,7 +1,7 @@
 # ProForma-20Q canonical task definition.
 #
 # This file is the SINGLE SOURCE OF TRUTH for the benchmark task. Every field is
-# distilled from the R14 build in the main Forma research repo
+# distilled from the camera-ready build in the main Forma research repo
 # (configs/r14_baselines.yaml data section; the ICAIF '26 camera-ready round) so that a rebuild here reproduces the
 # exact data environment the ICAIF '26 paper evaluates on. Do NOT edit these
 # values to "improve" a result -- changing them defines a different benchmark.
@@ -40,11 +40,11 @@ universe:
     sic_ranges:
       - { start: 6000, end: 6999 }
 
-  # NO CRSP-Compustat link filter. Up to R13 the panel was merged with
+  # NO CRSP-Compustat link filter. Before the camera-ready build the panel was merged with
   # crsp.ccmxpf_lnkhist and LINKED firms were trimmed to their link windows
   # (unlinked firms were kept in full); that dropped 292,812 firm-quarters
   # (14.6% of the same-vintage pull) for reasons unrelated to Compustat data
-  # quality, and nothing downstream read the CRSP columns. From R14 the universe
+  # quality, and nothing downstream read the CRSP columns. From the camera-ready build the universe
   # is comp.fundq + comp.co_industry alone: no CRSP entitlement is needed, and
   # pre-IPO, private-period and post-delisting quarters are part of the sample.
   # (Forma research repo #286.)
@@ -86,8 +86,9 @@ feature_engineering:
   reg_k_scale_lag: 4
   reg_k_feature_lags: [0, 8]
   # asinh-k is chosen so asinh(k * r) has this TOTAL (Pearson) kurtosis
-  # (normal = 3). R13 and earlier targeted TOTAL 6 by a Fisher/Pearson slip
-  # (pandas' kurtosis() is EXCESS); R14 targets 3 as intended (Forma #285).
+  # (normal = 3). Builds before the camera-ready one targeted TOTAL 6 by a
+  # Fisher/Pearson slip (pandas' kurtosis() is EXCESS); the camera-ready build
+  # targets 3 as intended (Forma #285).
   k_target_total_kurtosis: 3.0
   imputation:
     use: true
