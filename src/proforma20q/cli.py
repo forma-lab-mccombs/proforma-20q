@@ -190,7 +190,7 @@ def cmd_evaluate(args) -> int:
     forecasts: dict[str, Path] = {}
     for f in args.forecasts:
         name = Path(f).stem.replace("__predictions", "")
-        if not Path(f).is_file() and not args.allow_missing:
+        if not Path(f).exists() and not args.allow_missing:
             print(f"Forecast file not found: {f}", file=sys.stderr)
             return 2
         if name in forecasts:
@@ -205,12 +205,14 @@ def cmd_evaluate(args) -> int:
         for name in ("naive", "fade", "elasticnet", "linear"):
             p = fc_dir / f"{name}__predictions.parquet"
             mine = forecasts.get(name)
-            if mine is not None and not (p.exists() and mine.resolve() == p.resolve()):
-                # It used to win silently (`setdefault`): the leaderboard then
-                # showed the submission's score in the baseline's row.
+            if mine is not None and p.exists() and mine.resolve() != p.resolve():
+                # A real collision: the reference file exists and is a different
+                # file. It used to win silently (`setdefault`): the leaderboard
+                # then showed the submission's score in the baseline's row. With
+                # no reference file nothing is added, so there is nothing to take.
                 print(f"{mine} would be scored as {name!r}, the name of the reference "
                       f"{name} baseline that `--against baselines` adds"
-                      + (f" ({p})" if p.exists() else "")
+                      + f" ({p})"
                       + f". The model name is the file stem, so your file would take the "
                       f"baseline's row in the leaderboard. Rename it (e.g. my_{name}.parquet).",
                       file=sys.stderr)
@@ -227,12 +229,15 @@ def cmd_evaluate(args) -> int:
     for name, p in forecasts.items():
         print(f"  {name}  <-  {p}" + ("   (reference baseline)" if name in baselines else ""))
 
+    if args.mask_is_grid_aligned and args.grid_rows:
+        print("Note: --grid-rows takes precedence; --mask-is-grid-aligned is ignored "
+              "(the mask is realigned by (firm, origin) value).")
     truth = load_tabular(truth_path)
     try:
         res = evaluate_forecasts(forecasts, truth, allow_missing=args.allow_missing,
                                  sample_mask=args.sample_mask, grid_rows=args.grid_rows,
                                  mask_is_grid_aligned=args.mask_is_grid_aligned,
-                                 min_common_share=args.min_common_share)
+                                 min_common_share=args.min_common_share, report=False)
     except ForecastReadError as e:
         # One line, whatever the reader's own message looked like.
         print(f"Cannot score: {' '.join(str(e).split())}", file=sys.stderr)
@@ -245,7 +250,10 @@ def cmd_evaluate(args) -> int:
 
     # Which sample that table is on, repeated under it so it is the last thing
     # read: the numbers mean nothing without it.
-    print(f"\n{res.sample_line()}")
+    # report_lines() is the sample line, each model's coverage and the warnings.
+    # evaluate_forecasts was told not to print them, so this is the only copy.
+    lines = res.report_lines() or [res.sample_line()]
+    print(f"\n{lines[0]}")
     if not args.sample_mask:
         print("  This is NOT the leaderboard's sample, so these numbers are NOT comparable "
               "with the published\n  leaderboard. To score on the leaderboard's Full sample, "
@@ -254,8 +262,8 @@ def cmd_evaluate(args) -> int:
               "--grid-rows data/artifacts/full_sample_grid_rows.parquet\n"
               "  (python scripts/download_artifacts.py --out data/artifacts "
               "--only full_sample_mask_bits.npy full_sample_grid_rows.parquet)")
-    for w in res.warnings:
-        print(f"*** WARNING: {w}")
+    for line in lines[1:]:
+        print(line)
     if res.n_common == 0:
         print("ERROR: the scored sample is empty -- nothing was scored and every metric "
               "is NaN. See the per-model coverage and unmatched-row lines above.",

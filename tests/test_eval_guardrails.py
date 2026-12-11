@@ -330,16 +330,17 @@ def test_f21_validate_warns_about_ids_that_are_not_gvkey_shaped(world, capsys):
     rc, out, err = _cli(capsys, "validate", path)
     assert rc == 0                                   # a warning: the file is still valid
     assert "with 1 warning(s)" in out
-    assert "not gvkey-shaped" in err and "'nan'" in err and "'AAPL'" in err
+    assert "not a gvkey" in err and "will not match" in err
+    assert "'nan'" in err and "'AAPL'" in err
     assert "2 of 2,400 rows" in err
 
     rc, out, err = _cli(capsys, "validate", world["fc_path"])
-    assert rc == 0 and "gvkey-shaped" not in err and "warning(s)" not in out
+    assert rc == 0 and "not a gvkey" not in err and "warning(s)" not in out
 
     # categorical ids (what SUBMISSION.md recommends writing) are checked too
     from proforma20q.schema import forecast_warnings
     cat = bad.assign(firm=bad["firm"].astype("category"))
-    assert any("not gvkey-shaped" in w for w in forecast_warnings(cat))
+    assert any("not a gvkey" in w for w in forecast_warnings(cat))
     assert forecast_warnings(world["fc"]) == []
 
 
@@ -493,11 +494,12 @@ def test_f24_submission_named_like_a_baseline_is_refused(with_baselines, capsys)
     assert str(sub) in err and "'fade'" in err and "Rename" in err
     assert str(w["fade"]) in err                     # the baseline it would have replaced
 
-    # the same name with no such baseline on disk would still pose as it
+    # the same name with NO such baseline on disk adds nothing and overwrites
+    # nothing, so it is not a collision (it used to exit 2)
     lin = _write_fc(w["fc"], w["tmp"] / "sub" / "linear.parquet")
-    rc, _, err = _cli(capsys, "evaluate", lin, "--truth", w["truth_path"],
+    rc, out, _ = _cli(capsys, "evaluate", lin, "--truth", w["truth_path"],
                       "--against", "baselines", "--baseline-dir", w["bdir"])
-    assert rc == 2 and "'linear'" in err
+    assert rc == 0 and "Leaderboard" in out
 
     # without --against baselines the name is just a name
     rc, out, _ = _cli(capsys, "evaluate", sub, "--truth", w["truth_path"])
@@ -624,3 +626,98 @@ def test_metrics_match_an_independent_implementation(world):
     assert res.models["full"]["n_covered"] == int(keep.sum())
     assert res.models["other"]["n_covered"] == len(j)
     assert res.sample["binding_model"] == "other"
+
+
+# --------------------------------------------------------------------------- #
+# review fixes on the guardrails
+# --------------------------------------------------------------------------- #
+def test_fix1_validate_does_not_warn_about_ids_that_canonicalise_to_a_gvkey(world, capsys):
+    ok = world["fc"].copy()
+    ok["firm"] = ok["firm"].astype(str)
+    firms = sorted(ok["firm"].unique())[:3]
+    spell = {firms[0]: firms[0] + ".0", firms[1]: firms[1].zfill(8), firms[2]: " " + firms[2]}
+    ok["firm"] = ok["firm"].replace(spell)
+    path = _write_fc(ok, world["tmp"] / "spelled.parquet")
+    rc, out, err = _cli(capsys, "validate", path)
+    assert rc == 0 and "not a gvkey" not in err and "warning(s)" not in out
+    from proforma20q.schema import forecast_warnings, non_gvkey_firm_ids
+    assert non_gvkey_firm_ids(ok["firm"]) == (0, [])
+    assert not any("gvkey" in w for w in forecast_warnings(ok))
+
+
+def test_fix1_examples_are_capped_at_five_across_row_groups(world, capsys):
+    bad = world["fc"].copy()
+    bad["firm"] = bad["firm"].astype(str)
+    for i in range(9):
+        bad.loc[i * 100, "firm"] = f"TICK{i}"
+    path = _write_fc(bad, world["tmp"] / "many_bad.parquet", rows_per_group=300)
+    rc, _, err = _cli(capsys, "validate", path)
+    assert rc == 0 and "9 of" in err
+    assert err.count("'TICK") == 5
+
+
+def test_fix2_directory_forecast_reaches_the_reader(world, capsys):
+    d = world["tmp"] / "dataset_dir"
+    d.mkdir()
+    rc, _, err = _cli(capsys, "evaluate", d, "--truth", world["truth_path"])
+    assert "Forecast file not found" not in err          # it used to be refused here
+    assert rc == 2 and "Cannot score" in err
+
+
+def test_fix4_sample_line_says_what_the_count_is(world):
+    res = evaluate_forecasts({"m": world["fc"]}, world["truth"], verbose=False,
+                             sample_mask=world["fc"][world["fc"]["horizon"] == 1][KEYS])
+    line = res.sample_line()
+    assert "finite truth and a finite baseline" in line and "a finite truth value" not in line
+
+
+def test_fix4_sample_line_and_warnings_print_once(partial, capsys):
+    w = partial
+    rc, out, _ = _cli(capsys, "evaluate", w["fc_path"], w["part_path"],
+                      "--truth", w["truth_path"])
+    assert rc == 0
+    assert out.count("Scored sample:") == 1
+    assert out.count("*** WARNING: the common sample is only") == 1
+    assert out.count("Coverage by model") == 1
+
+
+def test_fix4_library_verbose_still_prints_the_report(world, capsys):
+    capsys.readouterr()
+    evaluate_forecasts({"m": world["fc"]}, world["truth"], verbose=True)
+    assert "Scored sample:" in capsys.readouterr().out
+
+
+def test_fix4_unmatched_reasons_can_exceed_the_row_count_and_the_output_says_so(world, capsys):
+    bad = world["fc"].copy()
+    bad["firm"] = bad["firm"].astype(str)
+    bad.loc[5, "firm"] = "nan"
+    path = _write_fc(bad, world["tmp"] / "unmatched.parquet")
+    rc, out, _ = _cli(capsys, "evaluate", path, "--truth", world["truth_path"])
+    assert rc == 0
+    assert "matched no truth cell and were NOT scored" in out
+    assert "a row can have several reasons" in out
+
+
+def test_fix4_mask_is_grid_aligned_with_grid_rows_prints_a_precedence_note(reordered, capsys):
+    r = reordered
+    rc, out, _ = _cli(capsys, "evaluate", r["fc_path"], "--truth", r["mine_path"],
+                      "--sample-mask", r["npy"], "--grid-rows", r["rows_path"],
+                      "--mask-is-grid-aligned")
+    assert rc == 0
+    assert "--grid-rows takes precedence" in out
+    rc, out, _ = _cli(capsys, "evaluate", r["fc_path"], "--truth", r["mine_path"],
+                      "--sample-mask", r["npy"], "--grid-rows", r["rows_path"])
+    assert rc == 0 and "takes precedence" not in out
+
+
+def test_fix4_low_share_with_full_coverage_blames_mask_cells_off_the_grid(world):
+    on = world["fc"][world["fc"]["horizon"] == 1][KEYS]
+    off = on.assign(origin=pd.to_datetime(on["origin"]) + pd.DateOffset(years=20))
+    mask = pd.concat([on, off], ignore_index=True)
+    res = evaluate_forecasts({"m": world["fc"]}, world["truth"], sample_mask=mask,
+                             verbose=False)
+    assert res.models["m"]["n_covered"] == res.sample["n_scoreable"] == len(on)
+    msg = next(w for w in res.warnings if "the common sample is only" in w)
+    assert "absent from this build's grid" in msg
+    assert f"only {len(on):,} of the mask's {len(mask):,} cells are on it" in msg
+    assert "binds it" not in msg

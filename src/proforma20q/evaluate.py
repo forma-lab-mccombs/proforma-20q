@@ -259,7 +259,8 @@ class EvalResult:
                 f"of the {len(self.models)} model(s) passed: {sm['n_common']:,} of the "
                 f"mask's {mask['n_cells']:,} cell(s) ({_pct(sm['common_share'])}). "
                 f"{mask['n_on_grid']:,} mask cell(s) are on this build's grid, "
-                f"{sm['n_scoreable']:,} of them with a finite truth value.")
+                f"{sm['n_scoreable']:,} of them with BOTH a finite truth and a finite "
+                f"baseline value (the cells that can be scored at all).")
 
     def report_lines(self) -> list[str]:
         """The sample, each model's own coverage, and every warning."""
@@ -289,6 +290,8 @@ class EvalResult:
             if not d["n_unmatched"]:
                 continue
             why = ", ".join(f"{n:,} {r}" for r, n in d["unmatched_reasons"].items())
+            why += (f"; a row can have several reasons, so these can add up to more "
+                    f"than {d['n_unmatched']:,}")
             eg = "; ".join("(" + ", ".join(f"{k}={v!r}" for k, v in e.items()) + ")"
                            for e in d["unmatched_examples"])
             lines.append(f"  {name}: {d['n_unmatched']:,} of {d['n_file_rows']:,} row(s) "
@@ -352,6 +355,7 @@ def evaluate_forecasts(
     mask_is_grid_aligned: bool | None = None,
     min_common_share: float = DEFAULT_MIN_COMMON_SHARE,
     verbose: bool = True,
+    report: bool = True,
 ) -> EvalResult:
     """Score one or more forecasts against a wide truth frame on the all-models
     common sample.
@@ -398,6 +402,9 @@ def evaluate_forecasts(
             mask (or of the truth grid's scoreable cells when there is no mask).
             Reporting only -- the scored sample is never changed by it.
         verbose: print progress + coverage diagnostics.
+        report: with ``verbose``, also print :meth:`EvalResult.report_lines`
+            (sample, coverage, warnings). The CLI passes ``False`` and prints
+            them itself, once, under the leaderboard.
 
     Returns:
         :class:`EvalResult`.
@@ -632,8 +639,9 @@ def evaluate_forecasts(
     res = EvalResult(metrics=metrics, n_common=n_common_total,
                      invariant_ok=invariant_ok, dropped_targets=dropped,
                      sample=sample, models=models, warnings=warn)
-    for line in res.report_lines():
-        log("  " + line)
+    if report:
+        for line in res.report_lines():
+            log("  " + line)
     return res
 
 
@@ -715,6 +723,11 @@ def _describe_sample(grid, mask_info, residuals, sources, n_scoreable, n_covered
     elif n_denom and share(n_common) < min_common_share:
         if binding is None:
             who = ""
+            if mask_info and mask_info.get("n_on_grid") is not None:
+                who = (f" Every model covers all {n_scoreable:,} scoreable cells, so the "
+                       f"gap is not a model's: it comes from mask cells absent from this "
+                       f"build's grid (only {mask_info['n_on_grid']:,} of the mask's "
+                       f"{mask_info['n_cells']:,} cells are on it).")
         elif models[binding]["n_covered"] == n_common:
             who = (f" {binding} binds it: it predicts only "
                    f"{_pct(models[binding]['coverage'])} of {of}.")

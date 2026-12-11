@@ -144,8 +144,11 @@ is computed on `mask ∩ your models' common sample`:
 
 ```bash
 proforma20q evaluate my_forecasts.parquet --against baselines \
-    --sample-mask data/artifacts/full_sample_mask_bits.npy
+    --sample-mask data/artifacts/full_sample_mask_bits.npy \
+    --grid-rows data/artifacts/full_sample_grid_rows.parquet
 ```
+
+(A `.npy` mask needs `--grid-rows` (or `--mask-is-grid-aligned`); `evaluate` exits 2 without one. Why is below.)
 
 The mask comes in two interchangeable forms, and **which one you need depends on
 your vintage**:
@@ -167,7 +170,8 @@ python scripts/download_artifacts.py --out data/artifacts \
     --only full_sample_mask_bits.npy full_sample_grid_rows.parquet
 ```
 
-That is everything the command above needs — *if* your `tabular_test` is
+That downloads both files the command above needs. Without `--grid-rows` the bitmap
+would be applied by row position, which is only right if your `tabular_test` is
 row-identical to the canonical one. It will not be: Compustat is revised, so a
 fresh pull drifts. **Pass the canonical row index alongside it and the
 bitmap works anyway** — the index came down with the same command

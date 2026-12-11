@@ -64,25 +64,32 @@ class SubmissionError(ValueError):
     """Raised when a forecast file does not conform to the submission schema."""
 
 
-# A gvkey is a string of up to six digits ("001045"). The evaluator joins on its
-# integer value, so an id that is not one -- the literal "nan" a stringified
-# missing value leaves behind, a ticker, "1045.0" -- matches no truth row.
-_GVKEY_RE = re.compile(r"[0-9]{1,6}\Z")
+# A gvkey is a string of up to six digits ("001045"). The evaluator joins on the
+# integer value after ``truth_grid.canon_firm_ids``, so "1045.0", "0001045" and
+# " 1045" all match; what matches nothing is an id that cannot become an integer
+# -- the literal "nan" a stringified missing value leaves behind, a ticker.
 _N_ID_EXAMPLES = 5
 
 
 def non_gvkey_firm_ids(firm: pd.Series) -> tuple[int, list[str]]:
-    """``(n_rows, distinct examples)`` of string firm ids that are not gvkey-shaped.
+    """``(n_rows, distinct examples)`` of string firm ids that cannot be matched.
 
-    Costs one factorization of the column (none if it is categorical); the shape
-    test itself runs over the distinct ids only. Non-string ids are not counted
+    "Cannot be matched" is decided on the canonicalised value, exactly as the
+    evaluator joins: an id :func:`~proforma20q.truth_grid.canon_firm_ids` turns
+    into an integer (``"1045.0"``, ``"0001045"``) is fine and is not counted.
+    Costs one factorization of the column (none if it is categorical); the test
+    itself runs over the distinct ids only. Non-string ids are not counted
     here -- :func:`validate_forecast` already rejects those outright.
     """
+    from .truth_grid import canon_firm_ids  # noqa: PLC0415  (truth_grid imports this module)
+
     if isinstance(firm.dtype, pd.CategoricalDtype):
         codes, uniq = firm.cat.codes.to_numpy(), firm.cat.categories
     else:
         codes, uniq = pd.factorize(firm)
-    bad = np.fromiter((isinstance(u, str) and _GVKEY_RE.match(u) is None for u in uniq),
+    canon = canon_firm_ids(pd.Series(np.asarray(uniq, dtype=object), dtype=object))
+    bad = np.fromiter((isinstance(u, str) and isinstance(c, str)
+                       for u, c in zip(uniq, canon.to_numpy(dtype=object))),
                       dtype=bool, count=len(uniq))
     if not bad.any():
         return 0, []
@@ -94,8 +101,8 @@ def non_gvkey_firm_ids(firm: pd.Series) -> tuple[int, list[str]]:
 def _non_gvkey_warning(n_bad: int, n_rows: int, examples: list[str]) -> str:
     shown = ", ".join(repr(x) for x in examples[:_N_ID_EXAMPLES])
     return (f"{n_bad:,} of {n_rows:,} rows ({n_bad / n_rows:.1%}) have a {FIRM_COL} id "
-            f"that is not gvkey-shaped (a string of up to six digits, e.g. '001045'): "
-            f"{shown}. They match no truth row, so `evaluate` drops them")
+            f"that is not a gvkey (a whole number, e.g. '001045'): "
+            f"{shown}. They will not match any truth row, so `evaluate` drops them")
 
 
 def normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
@@ -314,6 +321,7 @@ def scan_forecast_file(path) -> tuple[list[str], int, list[str]]:
             n, examples = non_gvkey_firm_ids(group[FIRM_COL])
             n_bad_id += n
             bad_ids.extend(x for x in examples if x not in bad_ids)
+            del bad_ids[_N_ID_EXAMPLES:]
         found = validate_forecast(group, strict=False, check_all_null=False)
         for p in found:
             msg = f"row-group {i}: {p}"
