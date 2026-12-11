@@ -211,7 +211,8 @@ def cmd_evaluate(args) -> int:
     import pandas as pd
 
     from .baselines.common import load_tabular
-    from .evaluate import evaluate_forecasts
+    from .evaluate import (ForecastReadError, SampleMaskError, bare_bit_mask_message,
+                           evaluate_forecasts)
     from .schema import PARQUET_ENGINE
 
     suffix = _default_suffix(args.tag)
@@ -221,25 +222,105 @@ def cmd_evaluate(args) -> int:
         print(f"Ground truth not found at {truth_path}. Run `proforma20q build` first, "
               f"or pass --truth.", file=sys.stderr)
         return 2
-    truth = load_tabular(truth_path)
 
-    forecasts: dict[str, object] = {}
+    # Every refusal below is decided before the truth is read: they are mistakes
+    # in the command, and each would otherwise produce a valid-looking score.
+    for flag, given in (("--sample-mask", args.sample_mask), ("--grid-rows", args.grid_rows)):
+        if given and not Path(given).exists():
+            print(f"{flag} file not found: {given}", file=sys.stderr)
+            return 2
+    # A grid-aligned bit array is matched by row position and only its SIZE can
+    # be checked, so a build with the canonical rows in another order would be
+    # scored on the wrong cells and exit 0.
+    if (args.sample_mask and str(args.sample_mask).endswith(".npy")
+            and not args.grid_rows and not args.mask_is_grid_aligned):
+        print(f"Refusing to score: {bare_bit_mask_message(args.sample_mask)}",
+              file=sys.stderr)
+        return 2
+
+    # Models are named by file stem, so two files can claim one name.
+    forecasts: dict[str, Path] = {}
     for f in args.forecasts:
-        forecasts[Path(f).stem.replace("__predictions", "")] = Path(f)
+        name = Path(f).stem.replace("__predictions", "")
+        if not Path(f).exists() and not args.allow_missing:
+            print(f"Forecast file not found: {f}", file=sys.stderr)
+            return 2
+        if name in forecasts:
+            print(f"Two forecast files would both be scored as {name!r} ({forecasts[name]} "
+                  f"and {f}): the model name is the file stem. Rename one of them.",
+                  file=sys.stderr)
+            return 2
+        forecasts[name] = Path(f)
+    baselines: set[str] = set()
     if args.against == "baselines":
         fc_dir = Path(args.baseline_dir)
         for name in ("naive", "fade", "elasticnet", "linear"):
             p = fc_dir / f"{name}__predictions.parquet"
+            mine = forecasts.get(name)
+            if mine is not None and p.exists() and mine.resolve() != p.resolve():
+                # A real collision: the reference file exists and is a different
+                # file. It used to win silently (`setdefault`): the leaderboard
+                # then showed the submission's score in the baseline's row. With
+                # no reference file nothing is added, so there is nothing to take.
+                print(f"{mine} would be scored as {name!r}, the name of the reference "
+                      f"{name} baseline that `--against baselines` adds"
+                      + f" ({p})"
+                      + f". The model name is the file stem, so your file would take the "
+                      f"baseline's row in the leaderboard. Rename it (e.g. my_{name}.parquet).",
+                      file=sys.stderr)
+                return 2
             if p.exists():
                 forecasts.setdefault(name, p)
+                baselines.add(name)
     if not forecasts:
         print("No forecast files to evaluate.", file=sys.stderr)
         return 2
 
-    res = evaluate_forecasts(forecasts, truth, allow_missing=args.allow_missing,
-                             sample_mask=args.sample_mask, grid_rows=args.grid_rows)
+    print(f"Truth: {truth_path}")
+    print(f"Scoring {len(forecasts)} forecast file(s):")
+    for name, p in forecasts.items():
+        print(f"  {name}  <-  {p}" + ("   (reference baseline)" if name in baselines else ""))
+
+    if args.mask_is_grid_aligned and args.grid_rows:
+        print("Note: --grid-rows takes precedence; --mask-is-grid-aligned is ignored "
+              "(the mask is realigned by (firm, origin) value).")
+    truth = load_tabular(truth_path)
+    try:
+        res = evaluate_forecasts(forecasts, truth, allow_missing=args.allow_missing,
+                                 sample_mask=args.sample_mask, grid_rows=args.grid_rows,
+                                 mask_is_grid_aligned=args.mask_is_grid_aligned,
+                                 min_common_share=args.min_common_share, report=False)
+    except ForecastReadError as e:
+        # One line, whatever the reader's own message looked like.
+        print(f"Cannot score: {' '.join(str(e).split())}", file=sys.stderr)
+        return 2
+    except SampleMaskError as e:
+        print(f"Cannot apply the sample mask: {e}", file=sys.stderr)
+        return 2
     print("\n=== Leaderboard (global pool) ===")
     print(res.leaderboard(args.sort).to_string(index=False))
+
+    # Which sample that table is on, repeated under it so it is the last thing
+    # read: the numbers mean nothing without it.
+    # report_lines() is the sample line, each model's coverage and the warnings.
+    # evaluate_forecasts was told not to print them, so this is the only copy.
+    lines = res.report_lines() or [res.sample_line()]
+    print(f"\n{lines[0]}")
+    if not args.sample_mask:
+        print("  This is NOT the leaderboard's sample, so these numbers are NOT comparable "
+              "with the published\n  leaderboard. To score on the leaderboard's Full sample, "
+              "pass the published mask and row index:\n"
+              "    --sample-mask data/artifacts/full_sample_mask_bits.npy "
+              "--grid-rows data/artifacts/full_sample_grid_rows.parquet\n"
+              "  (python scripts/download_artifacts.py --out data/artifacts "
+              "--only full_sample_mask_bits.npy full_sample_grid_rows.parquet)")
+    for line in lines[1:]:
+        print(line)
+    if res.n_common == 0:
+        print("ERROR: the scored sample is empty -- nothing was scored and every metric "
+              "is NaN. See the per-model coverage and unmatched-row lines above.",
+              file=sys.stderr)
+        return 1
     if args.out:
         written = res.write_csvs(args.out)
         print(f"\nWrote {len(written)} metric CSV(s) to {args.out}")
@@ -608,11 +689,23 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument("--sample-mask", default=None,
                    help="restrict scoring to a pooled-sample mask (parquet of firm/target/"
                         "origin/horizon keys, or the grid-aligned .npy bit array), e.g. "
-                        "the paper's Full 379.9M-cell sample")
+                        "the paper's Full 379.9M-cell sample. A .npy mask also needs "
+                        "--grid-rows (or --mask-is-grid-aligned). Without a mask the "
+                        "score is on the models' own common sample and is not "
+                        "comparable with the leaderboard")
     e.add_argument("--grid-rows", default=None,
                    help="canonical row index (full_sample_grid_rows.parquet) that lets a "
                         "grid-aligned --sample-mask apply to a vintage-drifted rebuild; "
                         "the bitmap is realigned by (firm, origin) value")
+    e.add_argument("--mask-is-grid-aligned", action="store_true",
+                   help="assert that the truth file is row-for-row identical (same rows, "
+                        "same order) to the one a .npy --sample-mask was built on, and "
+                        "apply the mask by row position without --grid-rows. Only the "
+                        "mask's size can be checked; a wrong assertion scores the wrong "
+                        "cells")
+    e.add_argument("--min-common-share", type=float, default=0.99,
+                   help="warn when the common sample is below this share of the mask "
+                        "(of the truth grid with no mask); default 0.99. Reporting only")
     e.set_defaults(func=cmd_evaluate)
 
     v = sub.add_parser("validate", help="check a forecast file against the submission schema")

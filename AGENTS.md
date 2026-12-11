@@ -179,8 +179,8 @@ public prompts and query harness suffice. The rules are in
   a repository, however good its score. Every row needs a `link`.
 - Do not hand-edit the leaderboard block in README.md or the bar images. Edit
   the CSV and run `python scripts/make_leaderboard.py`; CI fails if they drift.
-- A Full-track score comes from `evaluate --sample-mask` on the Full-sample
-  mask. The CSV's `cells` column is the canonical sample size; report your own
+- A Full-track score comes from `evaluate --sample-mask … --grid-rows` on the
+  Full-sample mask and its row index. The CSV's `cells` column is the canonical sample size; report your own
   `n_complete` separately, never in its place.
 
 ---
