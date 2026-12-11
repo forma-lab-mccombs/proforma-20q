@@ -37,7 +37,7 @@ REG_STATS_MD5 = "aa853a6a433ffe9d0de74180775507ea"
 def canonical_reg_stats_path(tag: str = CANONICAL_TAG) -> Path:
     """Where a *local* copy of the canonical ``regularization_stats`` would live.
 
-    The file is no longer bundled (it is Compustat-derived; see NOTICE), so this
+    The file is not bundled (it is Compustat-derived; see NOTICE), so this
     path usually does not exist. It stays supported as an override: drop a copy
     here, or pass ``--reg-stats <path>``, and no network access is needed.
     Callers that just want a usable file should use

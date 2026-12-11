@@ -1,8 +1,8 @@
 """Checksums and vintage-drift reporting for built artifacts.
 
-Constraint (README / brief Sec 3.1): no WRDS-derived *values* are distributed --
-so we publish only hashes plus coarse aggregate shape, and verify a user's
-rebuild against them.
+Constraint (Compustat licence; see NOTICE): no WRDS-derived *values* are
+distributed -- so we publish only hashes plus coarse aggregate shape, and
+verify a user's rebuild against them.
 
 * ``md5`` of each artifact file -> exact bit-for-bit reproduction check.
 * per-column md5 of the regularized target/level columns (values rounded before

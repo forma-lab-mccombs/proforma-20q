@@ -24,9 +24,8 @@ Protocol (all in the regularized target space of ``transforms.py``):
   plus the Gaussian calibration diagnostics ``z2`` (mean standardized squared
   residual, -> 1 when calibrated) and ``cover95`` (central-95% coverage).
 
-Mixture NLL, PIT histograms, and Diebold-Mariano tests are extended in the main
-research repo (publication plan Sec 4.4-4.5); port them here once they land,
-tracking the main repo rather than forking -- see SUBMISSION.md / README.
+Mixture NLL, PIT histograms, and Diebold-Mariano tests are not implemented
+here.
 """
 from __future__ import annotations
 
@@ -588,8 +587,8 @@ def _resolve_sample_mask(sample_mask, grid: TruthGrid, log, grid_rows=None) -> n
                 f"  The most likely cause is Compustat VINTAGE DRIFT, not a mistake: the "
                 f"grid-aligned mask is a bitmap over an exact row set (~{mask_rows:,} "
                 f"rows), so a rebuild that gains or loses even one test row cannot use "
-                f"it as-is. The README says outright that a fresh pull will not be "
-                f"bit-identical.\n"
+                f"it as-is, and a fresh WRDS pull is never bit-identical to the canonical "
+                f"snapshot (Compustat is revised).\n"
                 f"  FIX: pass the canonical row index alongside it. It is 1.9 MB and "
                 f"comes from the same gated bundle as the mask --\n"
                 f"    python scripts/download_artifacts.py --out data/artifacts "
