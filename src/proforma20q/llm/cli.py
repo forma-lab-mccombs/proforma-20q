@@ -89,8 +89,19 @@ def cmd_prompts(args) -> int:
 
 def _provider(args):
     from .providers import make_provider
+    from .providers import looks_like_credential
     kw = dict(effort=args.effort, max_tokens=args.max_tokens, base_url=args.base_url,
-              extra_headers=args.header or [], poll_secs=args.poll_secs)
+              extra_headers=args.header or [], poll_secs=args.poll_secs,
+              header_env=getattr(args, "header_env", None) or [],
+              batch_route=getattr(args, "batch_route", None) or "auto")
+    for h in args.header or []:
+        if ":" not in h:                    # malformed: rejected below, and never echoed
+            continue
+        name = h.split(":", 1)[0].strip()
+        if looks_like_credential(name):     # the name only: never echo the value
+            print(f"  NOTE: --header {name} puts a credential on the command line, where any "
+                  f"process listing on this machine shows it.\n        Prefer: "
+                  f"--header-env \"{name}=NAME_OF_AN_ENVIRONMENT_VARIABLE\"", file=sys.stderr)
     if getattr(args, "openai_api", None):
         kw["api_mode"] = args.openai_api
     return make_provider(args.provider, args.model, **kw)
@@ -119,7 +130,8 @@ def cmd_run(args) -> int:
     except ProviderError as e:
         print(f"ERROR: {e}", file=sys.stderr)
         print("  Nothing was billed for the request that failed; rerun the same command once "
-              "fixed (answered origins are kept).", file=sys.stderr)
+              "fixed (answered origins are kept;\n  a batch already submitted stays recorded in "
+              "batch.json and is collected, not resubmitted).", file=sys.stderr)
         return 2
     except ArchiveError as e:
         print(f"ERROR: {e}", file=sys.stderr)
@@ -199,14 +211,26 @@ def cmd_score(args) -> int:
         (run_dir / "score_report.json").write_text(json.dumps(report, indent=2, default=str),
                                                     encoding="utf-8")
         return 2
+    # Every model on the leaderboard needs its own name: a second forecast under
+    # a name already taken would silently replace (or be replaced by) the first.
     forecasts = {name: fc_path}
-    for f in args.compare or []:
-        forecasts[Path(f).stem.replace("__predictions", "")] = Path(f)
+    named = [(Path(f).stem.replace("__predictions", ""), Path(f), "--compare")
+             for f in args.compare or []]
     if args.against == "baselines":
         for b in ("naive", "fade", "elasticnet", "linear"):
             p = Path(args.baseline_dir) / f"{b}__predictions.parquet"
             if p.exists():
-                forecasts.setdefault(b, p)
+                named.append((b, p, "baseline"))
+    for other, p, what in named:
+        if other in forecasts:
+            print(f"ERROR: two forecasts are both named {other!r}:\n    {forecasts[other]}\n"
+                  f"    {p}  ({what})\n  One would silently replace the other on the leaderboard. "
+                  "Rename the --compare file (its name is the\n  file name without "
+                  "'__predictions.parquet'), or drop --against baselines.\n"
+                  f"  The run's own forecast was written to {fc_path}; nothing was scored.",
+                  file=sys.stderr)
+            return 2
+        forecasts[other] = p
     truth = load_sample_truth(truth_path, read_sample(args.sample))
     print(f"Truth: {len(truth):,} sample origins from {truth_path.name}")
     res = score(forecasts, truth)
@@ -229,6 +253,10 @@ def _print_cost(c: dict) -> None:
     print(f"Usage: {c['billed_calls']:,} billed call(s); input {t.get('input_tokens', 0):,}, "
           f"output {t.get('output_tokens', 0):,}, cache read {t.get('cache_read_input_tokens', 0):,}, "
           f"cache write {t.get('cache_creation_input_tokens', 0):,}")
+    if c.get("reasoning_tokens") is not None:
+        print(f"  reasoning tokens: {c['reasoning_tokens']:,} of the output tokens "
+              f"(reported by {c['reasoning_tokens_calls']:,} call(s); billed as output, "
+              "not priced separately)")
     if c["cost_usd"] is None:
         print(f"  cost: unknown -- {c['note']}")
     else:
@@ -304,10 +332,24 @@ def add_llm_parser(sub) -> None:
                    help="API base URL, e.g. a gateway. Anthropic: the root WITHOUT /v1 "
                         "(default https://api.anthropic.com); OpenAI: INCLUDING /v1 "
                         "(default https://api.openai.com/v1)")
+    r.add_argument("--header-env", action="append", default=None, metavar="NAME=ENV_VAR",
+                   help="extra HTTP header whose VALUE is read from the environment variable "
+                        "ENV_VAR, e.g. --header-env \"x-portkey-api-key=PORTKEY_API_KEY\" "
+                        "(repeatable). The way to pass a gateway credential: it never appears "
+                        "on the command line, and the value is never written to disk or printed")
     r.add_argument("--header", action="append", default=None,
-                   help="extra HTTP header 'Name: value' (repeatable; e.g. gateway auth)")
+                   help="extra HTTP header 'Name: value' (repeatable). For values that are not "
+                        "secret: a command line is visible to every process on the machine -- "
+                        "pass credentials with --header-env")
     r.add_argument("--openai-api", choices=["chat", "responses"], default=None,
                    help="OpenAI wire protocol (default chat; responses returns a reasoning summary)")
+    r.add_argument("--batch-route", choices=["auto", "native", "portkey"], default="auto",
+                   help="Anthropic batches: which HTTP routes carry the batch. native = "
+                        "/v1/messages/batches (Anthropic's API); portkey = the Portkey gateway's "
+                        "own batch API (/v1/batches, /v1/batches/{id}/output); auto (default) = "
+                        "native, and with --base-url the results are read from the native route "
+                        "or, failing that, from the gateway's. Recorded in run_meta.json and "
+                        "batch.json")
     r.add_argument("--expect-fingerprint", default=None,
                    help="refuse to run unless the sample hashes to this (>= 8 hex chars)")
     r.add_argument("--limit", type=int, default=None, help="send at most N new origins this time")

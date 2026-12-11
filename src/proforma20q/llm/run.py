@@ -491,12 +491,14 @@ def _collect(provider, batch_id, files, by_id, archive, raw_archive) -> dict:
     is simply run again -- lines already in ``raw_responses.jsonl`` /
     ``responses.jsonl`` are not written (or billed) a second time. Each line
     reaches the raw archive before it is parsed. Lines that cannot be matched
-    to an origin are returned as ``unattributed`` (they stay in the saved
-    file); the caller then refuses to mark the batch collected."""
+    to an origin -- ``non_json`` (not a JSON line) and ``unknown_id`` (no
+    ``custom_id`` of this run) -- are counted and stay in the saved file; the
+    caller decides whether the batch can be marked collected. ``n_results``
+    is the number of origins that have a result line."""
     have = {r["custom_id"]: r for r in read_archive(archive.path) if r.get("batch_id") == batch_id}
     raw_have = raw_archive.batch_index(batch_id)
     seen: set = set()
-    out = {"n_ok": 0, "n_err": 0, "unparsed": [], "unattributed": []}
+    out = {"n_ok": 0, "n_err": 0, "unparsed": [], "non_json": [], "unknown_id": []}
 
     def count(text, is_unparsed) -> None:
         out["n_ok" if text else "n_err"] += 0 if is_unparsed else 1
@@ -510,9 +512,11 @@ def _collect(provider, batch_id, files, by_id, archive, raw_archive) -> dict:
                 obj = None
             cid = provider.batch_line_id(obj) if obj is not None else None
             if cid is None or cid not in by_id:
-                out["unattributed"].append(source)
-                print(f"    WARN: {source} cannot be matched to an origin "
-                      f"(custom_id {cid!r}); kept in the saved file")
+                out["non_json" if obj is None else "unknown_id"].append(source)
+                if len(out["non_json"]) + len(out["unknown_id"]) <= 5:
+                    print(f"    WARN: {source} cannot be matched to an origin ("
+                          + ("not a JSON line" if obj is None else f"custom_id {cid!r}")
+                          + "); kept in the saved file")
                 continue
             if cid in seen:                 # e.g. in the output AND the error file: first wins
                 continue
@@ -532,6 +536,8 @@ def _collect(provider, batch_id, files, by_id, archive, raw_archive) -> dict:
             if c.unparsed:
                 _note_unparsed(c, out["unparsed"])
             count(c.text, c.unparsed)
+    out["n_results"] = len(seen)
+    out["unattributed"] = out["non_json"] + out["unknown_id"]
     return out
 
 
@@ -545,18 +551,24 @@ def _saved_outputs(run_dir: Path, b: dict) -> list[Path] | None:
 
 
 def _blocked_message(run_dir: Path, blocked: list[dict]) -> str:
-    lines = [f"ERROR: {len(blocked)} batch(es) returned result lines that could not be matched "
-             "to an origin:"]
+    lines = [f"ERROR: {len(blocked)} batch(es) could not be fully accounted for:"]
     for b in blocked:
-        lines.append(f"    batch {b['batch_id']}: {b['n_unattributed']} line(s), e.g. "
-                     + ", ".join(b["examples"]))
+        if b["n_unattributed"]:
+            lines.append(f"    batch {b['batch_id']}: {b['n_results']:,} of {b['n_requests']:,} "
+                         f"origins have a result, and {b['n_unattributed']:,} result line(s) could "
+                         "not be matched to an origin, e.g. " + ", ".join(b["examples"]))
+        else:
+            lines.append(f"    batch {b['batch_id']}: the output downloaded for its "
+                         f"{b['n_requests']:,} request(s) holds no result at all ("
+                         + (", ".join(b["files"]) or "no output file") + ")")
     lines += [
-        "  The provider's output is on disk, verbatim; nothing is lost and nothing was re-sent.",
+        "  What the provider returned is on disk, verbatim; nothing is lost and nothing was re-sent.",
         "  The batch is left UNCOLLECTED so its origins are not submitted (and billed) again.",
-        "  Once the parser reads that shape, rerun the same command: it re-parses the saved",
-        "  file(s) -- no download, no API call for that batch, nothing written twice.",
-        f"  To give up on those lines instead, set \"collected\": true on the batch in "
-        f"{run_dir / BATCH_SIDECAR};",
+        "  - Unmatched lines: once the parser reads that shape, rerun the same command. It re-parses",
+        "    the saved file(s): no download, no API call for that batch, nothing written twice.",
+        "  - An empty or wrong download: rename the saved batch_output__<id>.jsonl (keep it) and",
+        "    rerun the same command; the results are then fetched again.",
+        f"  To give up instead, set \"collected\": true on the batch in {run_dir / BATCH_SIDECAR};",
         "  the next run then resubmits every origin without an answer."]
     return "\n".join(lines)
 
@@ -582,6 +594,8 @@ def _run_batch(provider, system_prompt, todo, by_id, archive, raw_archive, run_d
         marker = {"batch_id": None, "provider": provider.name, "model": provider.model,
                   "started_at": pd.Timestamp.now(tz="UTC").isoformat(), "collected": False,
                   "n_requests": len(todo)}
+        if getattr(provider, "batch_route", None):
+            marker["batch_route"] = provider.batch_route
         sc["batches"].append(marker)
         _save_sidecar(run_dir, sc, scrub)
         try:
@@ -625,7 +639,14 @@ def _run_batch(provider, system_prompt, todo, by_id, archive, raw_archive, run_d
             names = provider.download_batch_outputs(bid, status, run_dir)
             b["output_files"] = names
             b["downloaded_at"] = pd.Timestamp.now(tz="UTC").isoformat()
+            # Enough to fetch the results again by hand: the provider's final
+            # status object, its file ids, and the URL each file came from.
             b["final_status"] = status
+            for key in ("output_file_id", "error_file_id", "results_url"):
+                if status.get(key):
+                    b[key] = status[key]
+            if getattr(provider, "batch_downloads", None):
+                b["output_urls"] = dict(provider.batch_downloads)
             if problem:
                 b["problem"] = problem
             _save_sidecar(run_dir, sc, scrub)
@@ -639,18 +660,35 @@ def _run_batch(provider, system_prompt, todo, by_id, archive, raw_archive, run_d
         res = _collect(provider, bid, files, by_id, archive, raw_archive)
         n_ok, n_err, n_unp = res["n_ok"], res["n_err"], len(res["unparsed"])
         b["n_succeeded"], b["n_errored"], b["n_unparsed"] = n_ok, n_err, n_unp
-        if res["unattributed"]:
-            # Output we could not attribute: do NOT mark the batch collected --
-            # that would resubmit (and bill again) origins the provider may
-            # have answered. A rerun re-parses the saved file.
-            b["collect_blocked"] = {"n_unattributed": len(res["unattributed"]),
-                                    "examples": res["unattributed"][:5],
+        # Lines that are not a result of this run stay in the saved file, and
+        # are counted here and in the run summary.
+        n_bad = len(res["unattributed"])
+        b["n_non_json_lines"], b["n_unknown_custom_id"] = len(res["non_json"]), len(res["unknown_id"])
+        out["batch_non_json_lines"] = out.get("batch_non_json_lines", 0) + len(res["non_json"])
+        out["batch_unknown_custom_id"] = out.get("batch_unknown_custom_id", 0) + len(res["unknown_id"])
+        n_req = b.get("n_requests") or 0
+        n_absent = n_req - res["n_results"] if n_req else None     # origins with no result line
+        if (n_bad and (n_absent is None or n_absent > 0)) or \
+                (n_req and not res["n_results"] and not problem):
+            # Marking the batch collected would resubmit (and bill again) every
+            # origin without a result -- but here that may be wrong: a line we
+            # could not attribute may be one of their answers, or the download
+            # holds no result at all for a batch the provider did not report
+            # as failed. Leave it uncollected; a rerun re-parses the saved file.
+            b["collect_blocked"] = {"n_unattributed": n_bad, "examples": res["unattributed"][:5],
+                                    "n_results": res["n_results"],
                                     "at": pd.Timestamp.now(tz="UTC").isoformat()}
             _save_sidecar(run_dir, sc, scrub)
             out.setdefault("batches_blocked", []).append(
-                {"batch_id": bid, "n_unattributed": len(res["unattributed"]),
-                 "examples": res["unattributed"][:3]})
+                {"batch_id": bid, "n_unattributed": n_bad, "examples": res["unattributed"][:3],
+                 "n_results": res["n_results"], "n_requests": n_req,
+                 "files": [f.name for f in files]})
             continue
+        if n_bad:
+            print(f"  WARNING: batch {bid}: {n_bad:,} line(s) of the saved output are not a result "
+                  f"of this run ({len(res['non_json']):,} not JSON, {len(res['unknown_id']):,} with "
+                  "an unknown custom_id);\n  every origin of the batch has its result, so they are "
+                  "counted and left in the saved file.")
         b.pop("collect_blocked", None)
         b["collected"] = True
         b["collected_at"] = pd.Timestamp.now(tz="UTC").isoformat()

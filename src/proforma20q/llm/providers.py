@@ -47,9 +47,14 @@ run directory before a line of it is parsed. Extraction (:meth:`Provider.extract
 never raises; a reply that arrived but could not be read -- an unexpected
 response shape -- comes back flagged ``unparsed`` and is not re-sent.
 
-**No credential is written anywhere.** ``describe()`` records header names
-only and a redacted base URL; :meth:`Provider.scrub` removes the key and the
-value of every credential-like header from anything bound for disk or a log.
+**No credential is written anywhere, and none needs to be on the command
+line.** A gateway credential is passed as ``header_env={'x-portkey-api-key':
+'PORTKEY_API_KEY'}`` (``--header-env``): the header's value is read from that
+environment variable, so it never appears in a process listing. ``describe()``
+records header names only (and the variable's name) and a redacted base URL;
+:meth:`Provider.scrub` removes the key, the value of every credential-like
+header and of every ``header_env`` header from anything bound for disk or a
+log.
 """
 from __future__ import annotations
 
@@ -75,6 +80,11 @@ OPENAI_BASE = "https://api.openai.com/v1"
 BATCH_HTTP_TIMEOUT_S = 120.0
 SYNC_TIMEOUT_S = 600.0
 RETRY_STATUSES = (429, 500, 502, 503, 504, 529)
+# A batch poll / result download that keeps failing is retried this many times
+# (every poll_secs: ~15 minutes at the default 60 s), then the run stops with
+# an error -- the batch stays recorded as uncollected and a rerun resumes it.
+MAX_FETCH_ATTEMPTS = 15
+BATCH_ROUTES = ("auto", "native", "portkey")
 
 PAPER_EFFORT = {"anthropic": "high", "openai": "medium"}
 # Keywords meaning "send no effort field". Not "none": OpenAI accepts
@@ -231,6 +241,18 @@ def _usage_dict(body) -> dict:
     return u if isinstance(u, dict) else {}
 
 
+def _with_reasoning(usage: dict, details) -> dict:
+    """``usage`` plus ``reasoning_tokens`` when the provider reported them.
+
+    Informational only: reasoning tokens are PART OF ``output_tokens`` (billed
+    as output), so nothing prices this key. The complete usage object, with
+    every other detail, is in ``raw_responses.jsonl``."""
+    n = details.get("reasoning_tokens") if isinstance(details, dict) else None
+    if isinstance(n, int) and not isinstance(n, bool):
+        usage["reasoning_tokens"] = n
+    return usage
+
+
 def _httpx():
     try:
         import httpx
@@ -300,9 +322,34 @@ def _parse_headers(extra_headers) -> dict:
     out = {}
     for h in extra_headers:
         if ":" not in h:
-            raise ValueError(f"--header expects 'Name: value', got {h!r}")
+            # Never echo the argument: it may be a credential typed as 'name=value'.
+            raise ValueError("--header expects 'Name: value'; got an argument without a ':' "
+                             "(for a credential use --header-env 'Name=ENV_VAR')")
         k, v = h.split(":", 1)
         out[k.strip()] = v.strip()
+    return out
+
+
+_ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*\Z")
+HEADER_ENV_USAGE = ("--header-env expects 'Header-Name=ENV_VAR': the NAME of an environment "
+                    "variable that holds the header's value, never the value itself")
+
+
+def _parse_header_env(header_env) -> dict:
+    """``['Header-Name=ENV_VAR', ...]`` (or a dict) -> ``{header name: env var
+    name}``. The right-hand side must look like a variable name; it is never
+    echoed when it does not, because the likeliest mistake is to have put the
+    credential itself there."""
+    if not header_env:
+        return {}
+    items = (header_env.items() if isinstance(header_env, dict)
+             else (h.split("=", 1) if "=" in h else (h, "") for h in header_env))
+    out = {}
+    for name, var in items:
+        name, var = str(name).strip(), str(var).strip()
+        if not name or not _ENV_NAME.match(var):
+            raise ValueError(f"{HEADER_ENV_USAGE} (header {name!r})")
+        out[name] = var
     return out
 
 
@@ -317,23 +364,57 @@ class Provider:
     extra_headers: dict = field(default_factory=dict)
     http_client: object = None
     poll_secs: float = 60.0
+    # Header name -> NAME of the environment variable holding its value
+    # (``--header-env``): how a gateway credential is passed without putting
+    # it on the command line, where any process listing shows it.
+    header_env: dict = field(default_factory=dict)
 
     name = "base"
     key_env = ""
 
     def __post_init__(self):
         self.extra_headers = _parse_headers(self.extra_headers)
+        self.header_env = _parse_header_env(self.header_env)
+        given = {h.lower() for h in self.extra_headers}
+        self._env_header_names: set[str] = set()
+        for name, var in self.header_env.items():
+            if name.lower() in given:
+                raise ValueError(f"header {name!r} is given by both --header and --header-env")
+            value = os.environ.get(var, "").strip()
+            if value:                       # an unset variable is reported by key()
+                self.extra_headers[name] = value
+                self._env_header_names.add(name)
         self.effort = resolve_effort(self.name, self.effort)
         self._sleep = time.sleep
+        # How many times a poll / result download is tried before giving up
+        # (see _fetch): a paid batch must never hang on "retrying in 60s".
+        self.max_attempts = MAX_FETCH_ATTEMPTS
         # Callable ``(custom_id, raw, **fields) -> raw_id``: the runner's raw
         # archive. Called with every response body BEFORE it is parsed.
         self.raw_sink = None
 
     # -- plumbing ------------------------------------------------------------
+    def _require_header_env(self) -> None:
+        """Every ``--header-env`` variable must be set -- and long enough to be
+        redacted: each such value is treated as a secret, whatever its header
+        is called. Checked when credentials are first needed, so a dry run
+        (which sends nothing) does not need the variables."""
+        for name, var in self.header_env.items():
+            if name not in self._env_header_names:
+                raise ProviderError(f"--header-env {name}={var}: the environment variable "
+                                    f"{var} is not set (or is empty)")
+            if len(self.extra_headers[name]) < MIN_SECRET_LEN:
+                raise ProviderError(
+                    f"--header-env {name}={var}: the value of {var} is shorter than "
+                    f"{MIN_SECRET_LEN} characters -- too short to be a credential, and too short "
+                    "to redact safely. Pass a header that is not a secret with --header.")
+
     def key(self) -> str:
+        self._require_header_env()
         k = self.api_key or os.environ.get(self.key_env, "")
         if not k and not self.extra_headers:
-            raise ProviderError(f"{self.key_env} is not set (or pass --header for a gateway)")
+            raise ProviderError(f"{self.key_env} is not set (or pass --header-env / --header "
+                                "for a gateway)")
         return k
 
     def check_credentials(self) -> None:
@@ -348,11 +429,14 @@ class Provider:
     # -- secrets ---------------------------------------------------------------
     def secrets(self) -> list[str]:
         """Every credential value this provider sends: the API key, the value
-        of each credential-like header (and the token of a ``Bearer <token>``
-        value), the password and query values of the base URL. Longest first."""
+        of each credential-like header and of EVERY header taken from the
+        environment with ``--header-env`` (plus the token of a ``Bearer
+        <token>`` value), the password and query values of the base URL.
+        Longest first."""
         out = [self.api_key or os.environ.get(self.key_env, "")]
         for name, value in self.extra_headers.items():
-            if looks_like_credential(name) and isinstance(value, str):
+            if ((looks_like_credential(name) or name in self._env_header_names)
+                    and isinstance(value, str)):
                 out.append(value)
                 out += value.split()[1:]
         if self.base_url:
@@ -449,77 +533,102 @@ class Provider:
             self.http_client = _httpx().Client(timeout=BATCH_HTTP_TIMEOUT_S)
         return self.http_client
 
-    def _get(self, url: str, label: str, stream: bool = False):
-        httpx = _httpx()
-        while True:
-            try:
-                r = self.http.get(url, headers=self.headers())
-            except httpx.HTTPError as e:
-                print(f"    {label}: transient {type(e).__name__}; retrying in {self.poll_secs:.0f}s")
-                self._sleep(self.poll_secs)
-                continue
-            if r.status_code in RETRY_STATUSES:
-                print(f"    {label}: HTTP {r.status_code}; retrying in {self.poll_secs:.0f}s")
-                self._sleep(self.poll_secs)
-                continue
-            if r.status_code != 200:
-                raise self._http_error(label, r)
-            return r
+    def _fetch(self, urls, label: str, handle):
+        """GET the first of ``urls`` that answers 200 and return
+        ``(handle(response), url)``; ``handle`` runs while the response is
+        still open (it may stream the body).
 
-    def _download(self, url: str, label: str, dest: Path) -> Path:
-        """Stream ``url`` to ``dest`` verbatim: written to ``<dest>.part``,
-        flushed and fsynced, then renamed -- so ``dest`` exists only complete.
-        Transient failures are retried like :meth:`_get`. (The bytes are
-        untouched unless they contain one of this provider's own secrets.)"""
-        from . import archive as _archive
+        ``urls`` are alternative routes to the SAME resource, tried in order
+        (a gateway may serve a batch's results on its own route only).
+        Transient failures -- a network error, a status in RETRY_STATUSES --
+        are retried every ``poll_secs``, but only ``max_attempts`` times: then
+        this stops with a ProviderError instead of waiting forever. A hard
+        refusal (any other status) from EVERY route is raised at once."""
         httpx = _httpx()
+        urls = [urls] if isinstance(urls, str) else list(urls)
+        last = "no response"
+        for attempt in range(1, self.max_attempts + 1):
+            refused = []
+            for url in urls:
+                try:
+                    with self.http.stream("GET", url, headers=self.headers()) as r:
+                        if r.status_code == 200:
+                            return handle(r), url
+                        r.read()
+                        last = self.scrub(f"HTTP {r.status_code} -- {r.text[:300]}")
+                        if r.status_code not in RETRY_STATUSES:
+                            refused.append(self._http_error(label, r))
+                except httpx.HTTPError as e:
+                    last = f"transient {type(e).__name__}"
+            if len(refused) == len(urls):       # no route can serve it: retrying cannot help
+                raise refused[-1]
+            if attempt < self.max_attempts:
+                print(f"    {label}: {last}; retrying in {self.poll_secs:.0f}s "
+                      f"(attempt {attempt} of {self.max_attempts})")
+                self._sleep(self.poll_secs)
+        raise ProviderError(
+            f"{label}: still failing after {self.max_attempts} attempts (last: {last}).\n"
+            "  Stopped retrying. Nothing is lost and nothing was resubmitted: a submitted batch "
+            "stays recorded\n  as uncollected in batch.json, and its results remain retrievable "
+            "from the provider.\n  Rerun the same command to try again." + self._retry_hint())
+
+    def _retry_hint(self) -> str:
+        return ""
+
+    def _get(self, url, label: str):
+        """One JSON/text resource, fully read (bounded retries: :meth:`_fetch`)."""
+        def read(r):
+            r.read()
+            return r
+        return self._fetch(url, label, read)[0]
+
+    def _download(self, url, label: str, dest: Path) -> str:
+        """Stream ``url`` (or the first of several candidate routes that
+        works) to ``dest`` verbatim: written to ``<dest>.part``, flushed and
+        fsynced, then renamed -- so ``dest`` exists only complete. Returns the
+        URL that served it. (The bytes are untouched unless they contain one
+        of this provider's own secrets.)"""
+        from . import archive as _archive
         dest = Path(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
         part = dest.with_name(dest.name + ".part")
         if part.exists():               # a download a killed process left behind: keep it
             _archive.move_aside(part, time.strftime("%Y%m%d-%H%M%S"))
-        while True:
-            try:
-                with self.http.stream("GET", url, headers=self.headers()) as r:
-                    if r.status_code in RETRY_STATUSES:
-                        r.read()
-                        print(f"    {label}: HTTP {r.status_code}; retrying in {self.poll_secs:.0f}s")
-                        self._sleep(self.poll_secs)
-                        continue
-                    if r.status_code != 200:
-                        r.read()
-                        raise self._http_error(label, r)
-                    with part.open("wb") as fh:
-                        tail = b""
-                        for chunk in r.iter_bytes():
-                            head, nl, tail = (tail + chunk).rpartition(b"\n")
-                            fh.write(self._scrub_bytes(head + nl))
-                        fh.write(self._scrub_bytes(tail))
-                        _archive.fsync_file(fh)
-            except httpx.HTTPError as e:
-                print(f"    {label}: transient {type(e).__name__}; retrying in {self.poll_secs:.0f}s")
-                self._sleep(self.poll_secs)
-                continue
-            os.replace(part, dest)
-            return dest
 
-    def batch_output_sources(self, batch_id: str, status: dict) -> list[tuple[str, str]]:
-        """``[(file name, url)]`` of a finished batch's result files."""
+        def save(r):
+            with part.open("wb") as fh:
+                tail = b""
+                for chunk in r.iter_bytes():
+                    head, nl, tail = (tail + chunk).rpartition(b"\n")
+                    fh.write(self._scrub_bytes(head + nl))
+                fh.write(self._scrub_bytes(tail))
+                _archive.fsync_file(fh)
+
+        _none, used = self._fetch(url, label, save)
+        os.replace(part, dest)
+        return used
+
+    def batch_output_sources(self, batch_id: str, status: dict) -> list[tuple[str, list[str]]]:
+        """``[(file name, [url, alternative url, ...])]`` of a finished
+        batch's result files."""
         return []
 
     def download_batch_outputs(self, batch_id: str, status: dict, run_dir) -> list[str]:
         """Save every result file of a finished batch into ``run_dir``,
         verbatim, BEFORE anything is parsed; returns the file names. A file
-        that is already there is not downloaded again."""
+        that is already there is not downloaded again. ``batch_downloads``
+        then maps each downloaded file to the (redacted) URL that served it."""
         names = []
-        for name, url in self.batch_output_sources(batch_id, status):
+        self.batch_downloads: dict[str, str] = {}
+        for name, urls in self.batch_output_sources(batch_id, status):
             dest = Path(run_dir) / name
             if not dest.exists():
-                self._download(url, f"batch file {name}", dest)
+                used = self._download(urls, f"batch {batch_id} results ({name})", dest)
+                self.batch_downloads[name] = redact_url(used)
             names.append(name)
         return names
 
-    def _iter_jsonl(self, url: str, label: str) -> Iterator[Completion]:
+    def _iter_jsonl(self, url, label: str) -> Iterator[Completion]:
         r = self._get(url, label)
         # Split on "\n" only: JSON strings may carry U+2028 and friends verbatim.
         for line in r.content.split(b"\n"):
@@ -529,7 +638,7 @@ class Provider:
             try:
                 obj = json.loads(line)
             except ValueError:
-                print(f"    WARN: non-JSON result line skipped: {line[:120]!r}")
+                print("    WARN: non-JSON result line skipped")
                 continue
             yield self.extract(None, obj, batch=True)
 
@@ -538,20 +647,24 @@ class Provider:
         ``custom_id``). The runner does NOT use this: it saves the output to
         disk first (:meth:`download_batch_outputs`) and parses the saved file."""
         seen: set = set()
-        for name, url in self.batch_output_sources(status["id"], status):
-            for c in self._iter_jsonl(url, f"batch file {name}"):
+        for name, urls in self.batch_output_sources(status["id"], status):
+            for c in self._iter_jsonl(urls, f"batch {status['id']} results ({name})"):
                 if c.custom_id in seen:
                     continue
                 seen.add(c.custom_id)
                 yield c
 
     def describe(self) -> dict:
-        """What ``run_meta.json`` records. Header NAMES only, never values;
-        the base URL without userinfo or query values; never the key."""
-        return {"provider": self.name, "model": self.model, "effort": self.effort,
-                "max_tokens": self.max_tokens,
-                "base_url": redact_url(self.base_url or self.default_base),
-                "extra_header_names": sorted(self.extra_headers)}
+        """What ``run_meta.json`` records. Header NAMES only, never values
+        (for a ``--header-env`` header: the name of the variable it came
+        from); the base URL without userinfo or query values; never the key."""
+        d = {"provider": self.name, "model": self.model, "effort": self.effort,
+             "max_tokens": self.max_tokens,
+             "base_url": redact_url(self.base_url or self.default_base),
+             "extra_header_names": sorted(set(self.extra_headers) | set(self.header_env))}
+        if self.header_env:
+            d["header_env"] = dict(sorted(self.header_env.items()))
+        return d
 
     default_base = ""
 
@@ -565,6 +678,17 @@ class Provider:
 @dataclass
 class AnthropicProvider(Provider):
     sdk_client: object = None
+    # Which HTTP routes carry a BATCH (sync calls are unaffected):
+    #   native  -- Anthropic's Message Batches API under {base}/v1/messages/batches.
+    #   portkey -- the Portkey gateway's own batch API: POST {base}/v1/batches,
+    #              GET {base}/v1/batches/{id}, GET {base}/v1/batches/{id}/output
+    #              (Anthropic-native request and result bodies; an OpenAI-shaped
+    #              status object). The gateway answers the native RESULTS route
+    #              with HTTP 500 on an ended batch.
+    #   auto    -- (default) native; and, when a base URL (a gateway) is set,
+    #              the results are fetched from the native route or, failing
+    #              that, from the gateway's /v1/batches/{id}/output.
+    batch_route: str = "auto"
 
     name = "anthropic"
     key_env = "ANTHROPIC_API_KEY"
@@ -572,6 +696,8 @@ class AnthropicProvider(Provider):
 
     def __post_init__(self):
         super().__post_init__()
+        if self.batch_route not in BATCH_ROUTES:
+            raise ValueError(f"batch_route must be one of {BATCH_ROUTES}, got {self.batch_route!r}")
         self.max_tokens_requested = self.max_tokens
         for key, cap in MAX_OUTPUT_CAPS.items():
             if _model_is(self.model, key) and self.max_tokens > cap:
@@ -607,6 +733,7 @@ class AnthropicProvider(Provider):
         d["effort_sent"] = (tp.get("output_config") or {}).get("effort")
         d["anthropic_version"] = self.api_version
         d["sdk_version"] = anthropic_sdk_version()
+        d["batch_route"] = self.batch_route
         if self.max_tokens_requested != self.max_tokens:
             d["max_tokens_requested"] = self.max_tokens_requested
         return d
@@ -825,46 +952,93 @@ class AnthropicProvider(Provider):
         reqs = [{"custom_id": cid, "params": self.request_params(s, u)} for cid, s, u in items]
         if not reqs:
             raise ValueError("submit_batch called with zero requests")
-        r = self.http.post(f"{self.base}/v1/messages/batches", headers=self.headers(),
+        r = self.http.post(self._batch_url(self._batch_routes()[0]), headers=self.headers(),
                            json={"requests": reqs})
         if r.status_code != 200:
             raise self._http_error("batch create", r)
-        j = r.json()
-        if not j.get("id"):
+        j = _body_of(r)
+        if not isinstance(j, dict) or not j.get("id"):
             raise ProviderError(self.scrub(f"batch create returned no id: {r.text[:500]}"))
         return {"batch_id": j["id"], "n_requests": len(reqs)}
+
+    def _batch_routes(self) -> tuple[str, ...]:
+        """The batch routes in use, in the order they are tried. A batch is
+        CREATED on the first only (one submission, never two); reading its
+        status and results falls back to the next when the first fails."""
+        if self.batch_route == "auto":
+            return ("native", "portkey") if self.base_url else ("native",)
+        return (self.batch_route,)
+
+    def _batch_url(self, route: str, batch_id: str | None = None, results: bool = False) -> str:
+        if route == "portkey":
+            root, tail = f"{self.base}/v1/batches", "/output"
+        else:
+            root, tail = f"{self.base}/v1/messages/batches", "/results"
+        if batch_id is None:
+            return root
+        return f"{root}/{batch_id}" + (tail if results else "")
+
+    def _retry_hint(self) -> str:
+        if self.base_url and self.batch_route == "native":
+            return ("\n  Through the Portkey gateway, --batch-route portkey (or the default, auto) "
+                    "reads the batch from the\n  gateway's own batch API (/v1/batches/{id}/output).")
+        return ""
 
     def poll_batch(self, batch_id: str, max_polls: int | None = None) -> dict:
         n = 0
         last = None
+        urls = [self._batch_url(r, batch_id) for r in self._batch_routes()]
         while True:
-            j = self._get(f"{self.base}/v1/messages/batches/{batch_id}", "batch retrieve").json()
-            counts = j.get("request_counts") or {}
-            line = f"status={j.get('processing_status')} {counts}"
+            r = self._get(urls, f"batch {batch_id} retrieve")
+            j = _body_of(r)
+            if not isinstance(j, dict):
+                raise ProviderError(self.scrub(
+                    f"batch {batch_id} retrieve: the status is not a JSON object: {r.text[:300]}"))
+            st = j.get("processing_status")
+            line = f"status={st if st is not None else j.get('status')} {j.get('request_counts') or {}}"
             if line != last:
                 print(f"    [{time.strftime('%H:%M:%S')}] {line}")
                 last = line
-            if j.get("processing_status") == "ended":
+            if self.batch_done(j):
                 return j
             n += 1
             if max_polls is not None and n >= max_polls:
                 return j
             self._sleep(self.poll_secs)
 
-    @staticmethod
-    def batch_done(status: dict) -> bool:
-        return status.get("processing_status") == "ended"
+    # The gateway's batch API reports an OpenAI-shaped status object.
+    GATEWAY_TERMINAL = ("completed", "ended", "failed", "expired", "cancelled", "canceled")
 
-    def batch_output_sources(self, batch_id: str, status: dict) -> list[tuple[str, str]]:
-        own = f"{self.base}/v1/messages/batches/{batch_id}/results"
-        # Through a gateway, the server's results_url points past it (straight
-        # at the provider); always fetch through the configured base.
-        url = own if self.base_url else (status.get("results_url") or own)
-        return [(batch_file_name("output", batch_id), url)]
+    @classmethod
+    def batch_done(cls, status: dict) -> bool:
+        """Decided from the status object's shape: Anthropic's own
+        (``processing_status``), or the gateway's (``status`` plus
+        ``request_counts {total, completed, failed}``; its ``status`` can be
+        null while the counts are already complete)."""
+        if status.get("processing_status") is not None:
+            return status["processing_status"] == "ended"
+        if status.get("status") in cls.GATEWAY_TERMINAL:
+            return True
+        rc = status.get("request_counts")
+        rc = rc if isinstance(rc, dict) else {}
+        total = rc.get("total") or 0
+        return total > 0 and (rc.get("completed") or 0) + (rc.get("failed") or 0) >= total
+
+    def batch_output_sources(self, batch_id: str, status: dict) -> list[tuple[str, list[str]]]:
+        urls = [self._batch_url(r, batch_id, results=True) for r in self._batch_routes()]
+        # Direct use: the server names its results URL. Through a gateway that
+        # URL points past it (straight at the provider): fetch through the
+        # configured base instead.
+        if not self.base_url and self.batch_route != "portkey" and status.get("results_url"):
+            urls[0] = status["results_url"]
+        return [(batch_file_name("output", batch_id), urls)]
 
     def batch_problem(self, status: dict) -> str | None:
         if status.get("cancel_initiated_at") or status.get("processing_status") == "canceling":
             return "batch was canceled (unprocessed requests come back as 'canceled')"
+        if status.get("processing_status") is None and \
+                status.get("status") in ("failed", "expired", "cancelled", "canceled"):
+            return f"batch {status['status']}"
         return None
 
 
@@ -924,17 +1098,21 @@ class OpenAIProvider(Provider):
     def _usage_chat(u: dict) -> dict:
         cached = ((u.get("prompt_tokens_details") or {}).get("cached_tokens", 0)) or 0
         prompt = u.get("prompt_tokens", 0) or 0
-        return {"input_tokens": max(prompt - cached, 0),
-                "output_tokens": u.get("completion_tokens", 0) or 0,
-                "cache_creation_input_tokens": 0, "cache_read_input_tokens": cached}
+        return _with_reasoning(
+            {"input_tokens": max(prompt - cached, 0),
+             "output_tokens": u.get("completion_tokens", 0) or 0,
+             "cache_creation_input_tokens": 0, "cache_read_input_tokens": cached},
+            u.get("completion_tokens_details"))
 
     @staticmethod
     def _usage_responses(u: dict) -> dict:
         cached = ((u.get("input_tokens_details") or {}).get("cached_tokens", 0)) or 0
         inp = u.get("input_tokens", 0) or 0
-        return {"input_tokens": max(inp - cached, 0),
-                "output_tokens": u.get("output_tokens", 0) or 0,
-                "cache_creation_input_tokens": 0, "cache_read_input_tokens": cached}
+        return _with_reasoning(
+            {"input_tokens": max(inp - cached, 0),
+             "output_tokens": u.get("output_tokens", 0) or 0,
+             "cache_creation_input_tokens": 0, "cache_read_input_tokens": cached},
+            u.get("output_tokens_details"))
 
     # Keys of a chat message that are not answer output. A reply with no text
     # and any OTHER non-empty key (tool_calls, audio, something new) carries
@@ -1112,7 +1290,11 @@ class OpenAIProvider(Provider):
         n = 0
         last = None
         while True:
-            j = self._get(f"{self.base}/batches/{batch_id}", "batch retrieve").json()
+            r = self._get(f"{self.base}/batches/{batch_id}", f"batch {batch_id} retrieve")
+            j = _body_of(r)
+            if not isinstance(j, dict):
+                raise ProviderError(self.scrub(
+                    f"batch {batch_id} retrieve: the status is not a JSON object: {r.text[:300]}"))
             line = f"status={j.get('status')} {j.get('request_counts') or {}}"
             if line != last:
                 print(f"    [{time.strftime('%H:%M:%S')}] {line}")
@@ -1138,9 +1320,9 @@ class OpenAIProvider(Provider):
                            for e in errs[:5])
         return f"batch {st}" + (f": {detail}" if detail else " (no error detail returned)")
 
-    def batch_output_sources(self, batch_id: str, status: dict) -> list[tuple[str, str]]:
+    def batch_output_sources(self, batch_id: str, status: dict) -> list[tuple[str, list[str]]]:
         """The output file, then the error file (requests that failed)."""
-        return [(batch_file_name(kind, batch_id), f"{self.base}/files/{status[key]}/content")
+        return [(batch_file_name(kind, batch_id), [f"{self.base}/files/{status[key]}/content"])
                 for kind, key in (("output", "output_file_id"), ("errors", "error_file_id"))
                 if status.get(key)]
 
@@ -1226,5 +1408,8 @@ def make_provider(provider: str | None, model: str, **kw) -> Provider:
         kw.pop("api_mode", None)
         return AnthropicProvider(model=model, **kw)
     if prov == "openai":
+        if kw.pop("batch_route", "auto") not in ("auto", "native"):
+            raise ValueError("--batch-route portkey applies to Anthropic batches only "
+                             "(an OpenAI batch uses the OpenAI Batch API at --base-url)")
         return OpenAIProvider(model=model, **kw)
     raise ValueError(f"unknown provider {prov!r} (anthropic | openai)")

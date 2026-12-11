@@ -105,6 +105,7 @@ def summarize_cost(records: list[dict], model: str, *, batch: bool | None = None
     tok_by = {"batch": defaultdict(int), "list": defaultdict(int)}
     n_calls = 0
     near_cap = 0
+    reasoning = n_reasoning = 0
     # One billed call per provider response. Records of the same response --
     # the same raw_id (an `llm reparse` record supersedes the one it re-read),
     # or the same (batch, origin) collected twice -- count once; the LAST
@@ -128,6 +129,10 @@ def summarize_cost(records: list[dict], model: str, *, batch: bool | None = None
             tok_by[kind][k] += v
         if max_tokens and (u.get("output_tokens", 0) or 0) >= 0.94 * max_tokens:
             near_cap += 1
+        if u.get("reasoning_tokens") is not None:
+            # Reported, never priced: reasoning tokens are part of output_tokens.
+            reasoning += int(u["reasoning_tokens"] or 0)
+            n_reasoning += 1
     cost = None
     if rate:
         cost = cost_of(tok_by["batch"], rate, discount) + cost_of(tok_by["list"], rate, 1.0)
@@ -140,4 +145,8 @@ def summarize_cost(records: list[dict], model: str, *, batch: bool | None = None
             "cost_usd": cost,
             "cost_per_call_usd": (cost / n_calls) if (cost is not None and n_calls) else None,
             "near_max_tokens_calls": near_cap,
+            # Of the output tokens, how many the provider reported as reasoning
+            # (None: no call reported any). Already inside output_tokens.
+            "reasoning_tokens": reasoning if n_reasoning else None,
+            "reasoning_tokens_calls": n_reasoning,
             "note": None if rate else f"no rate for {model!r}; pass --rates"}
