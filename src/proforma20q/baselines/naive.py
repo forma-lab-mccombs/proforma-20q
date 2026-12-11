@@ -20,7 +20,7 @@
   have ``|rho| > 1``; predictions stay bounded because the inputs are the
   build-time +/-6-sigma-clipped levels). Fitting one pooled slope per horizon
   *across* items instead is a different, much weaker baseline (Full-sample
-  R^2 0.106 vs 0.183) -- an earlier release shipped that by mistake.
+  R^2 0.106 vs 0.183) -- do not substitute it.
 
   Pairs with fewer than ``MIN_FIT_N`` finite fit rows (never the case on a
   canonical-scale build) fall back to the bounded no-signal fade
@@ -47,9 +47,9 @@ SEASONAL_PERIOD = 4
 N_LEVEL_LAGS = 4
 
 #: Minimum finite fit rows for a per-(item, horizon) fade fit; below it the
-#: pair falls back to the bounded no-signal fade. Matches the internal
-#: pipeline's threshold. Never binding at canonical scale, so it is a module
-#: constant rather than a public knob.
+#: pair falls back to the bounded no-signal fade. Matches the threshold
+#: behind the published baseline numbers. Never binding at canonical scale,
+#: so it is a module constant rather than a public knob.
 MIN_FIT_N = 100
 
 

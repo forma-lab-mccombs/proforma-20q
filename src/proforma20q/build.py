@@ -284,9 +284,8 @@ def compute_scale(df: pd.DataFrame, scaling_cfg: dict) -> pd.Series:
 # ``Series.kurtosis()`` returns EXCESS (Fisher) kurtosis, so the target is
 # converted to that scale before comparing. Before the camera-ready build the
 # comparison was against 3.0 on the excess scale, i.e. TOTAL kurtosis 6 -- a
-# Fisher/Pearson slip fixed in the camera-ready build (Forma research repo
-# #285). ``task.yaml`` pins the value under
-# ``feature_engineering.k_target_total_kurtosis``.
+# Fisher/Pearson slip fixed in the camera-ready build. ``task.yaml`` pins the
+# value under ``feature_engineering.k_target_total_kurtosis``.
 DEFAULT_K_TARGET_TOTAL_KURTOSIS = 3.0
 K_TARGET_TOTAL_KURTOSIS_KEY = "k_target_total_kurtosis"
 
@@ -647,8 +646,8 @@ def _stats_arrays(reg_stats: pd.DataFrame, q_lo: int, n_q: int) -> dict[str, tup
     """feature -> (mu, sigma) as dense arrays indexed by ``qord - q_lo``."""
     dup = reg_stats.duplicated(subset=["feature", "quarter"])
     if dup.any():
-        # The pre-rewrite lookup (`Series.map` on a quarter-indexed frame) raised
-        # on a duplicated index. Silently keeping the first would let a malformed
+        # Refuse duplicates outright (a `Series.map` lookup on a quarter-indexed
+        # frame would raise too). Silently keeping the first would let a malformed
         # reg-stats artifact define the target space.
         first = reg_stats.loc[dup, ["feature", "quarter"]].head(3).to_dict("records")
         raise ValueError(
@@ -1159,10 +1158,10 @@ def read_id_maps(processed_dir, suffix: str) -> dict[str, pd.DataFrame]:
     return out
 
 
-# The canonical camera-ready build's firm universe (README: 43,388 firms; the untrimmed
-# Sep-2025 comp.fundq panel after the financial-sector exclusion). The gvkey
-# universe drifts with the Compustat vintage, so unlike the account/industry
-# maps the firm map has no exact pin -- only a count with a drift tolerance,
+# The canonical camera-ready build's firm universe (docs/building.md: 43,388
+# firms; the untrimmed Sep-2025 comp.fundq panel after the financial-sector
+# exclusion). The gvkey universe drifts with the Compustat vintage, so unlike
+# the account/industry maps the firm map has no exact pin -- only a count with a drift tolerance,
 # plus the ordering rule.
 CANONICAL_N_FIRMS = 43_388
 
@@ -1355,9 +1354,10 @@ def build(
             ``regularization_stats__*.parquet`` or an in-memory frame with columns
             ``quarter, mu, sigma, feature, k``. Pinning the published canonical
             reg-stats makes the target/eval space independent of the builder's
-            Compustat vintage and environment (see README / issue #1), so the
-            paper's numbers reproduce even when a fresh vintage shifts the raw
-            features. Default (None) re-estimates on the train split.
+            Compustat vintage and environment (see docs/reproducing.md /
+            issue #1), so the paper's numbers reproduce even when a fresh
+            vintage shifts the raw features. Default (None) re-estimates on
+            the train split.
         verbose: progress printing.
 
     Returns:

@@ -28,8 +28,7 @@ from .common import (
     target_columns,
 )
 
-# Canonical ElasticNet grid (Forma configs/r14_baselines.yaml; unchanged since the
-# paper-submission build).
+# Canonical ElasticNet grid (unchanged since the paper-submission build).
 ELASTICNET_GRID = {
     "alpha": [0.01, 0.1, 1.0, 10.0, 100.0, 1000.0],
     "l1_ratio": [0.01, 0.1, 0.3, 0.5, 0.7, 0.9, 0.99],

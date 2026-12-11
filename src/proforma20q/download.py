@@ -7,10 +7,10 @@ financial firms (SIC 6000-6999) excluded.
 
 There is no CRSP dependency. Before the camera-ready build the panel was also
 merged with the CRSP-Compustat link table and linked firms were trimmed to their
-link windows (written as ``compustat_with_permno.parquet``). The camera-ready
-build drops that trim (Forma
-research repo #286): it removed ~15% of the pull for reasons unrelated to
-Compustat data quality, and nothing downstream read the CRSP columns.
+link windows; ``compustat_with_permno.parquet`` was the file name of that
+variant, and ``build`` refuses it. The camera-ready build drops that trim: it
+removed ~15% of the pull for reasons unrelated to Compustat data quality, and
+nothing downstream read the CRSP columns.
 
 NOTHING here is distributed with the benchmark: WRDS/Compustat credentials and
 license are the user's responsibility (see README). The ``wrds`` client is an
