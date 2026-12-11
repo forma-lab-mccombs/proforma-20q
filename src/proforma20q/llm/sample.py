@@ -51,7 +51,7 @@ LLM_NOISE_SEED_OFFSET = 1        # the noise subset is drawn with seed + 1
 
 # The camera-ready LLM sample: this package's recipe run on the canonical
 # camera-ready build (tag r14_node_optionD_indfe_val8). NEW in this package --
-# it is not the paper's LLM sample (that one was drawn on the submission build;
+# it is not the paper's LLM sample (that one was drawn on the paper-submission build;
 # see below). A fresh WRDS pull is a different Compustat vintage, so a rebuild can
 # fingerprint differently; the check then reports a mismatch rather than
 # passing silently.
@@ -62,7 +62,7 @@ CAMERA_READY_POOL_N_ORIGINS = 370934     # eligible pool on the canonical camera
 CAMERA_READY_POOL_N_FIRMS = 13299
 
 # The paper's LLM sample (used in the camera-ready LLM column): drawn on the
-# submission build, then re-scored on the camera-ready build without
+# paper-submission build, then re-scored on the camera-ready build without
 # re-querying (companion repo README, "The LLM column on the camera-ready
 # build"). Recorded for
 # reference; this package cannot regenerate it from a camera-ready build.

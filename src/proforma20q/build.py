@@ -758,7 +758,7 @@ def _fill_tabular(panel: TabularPanel, reg_stats: pd.DataFrame, target_items: li
 
     # -- keep conditions that do not need the wide matrix, applied first --
     # Condition 0: drop the earliest `min_lookback-1` GLOBAL quarters, which cannot
-    # carry enough history after feature engineering. On the canonical submission build
+    # carry enough history after feature engineering. On the canonical paper-submission build
     # these quarters have no rows that survive the scale / all-NaN conditions, so
     # this is a no-op there, but it matches the reference for other sample windows.
     all_quarters = np.unique(panel.qord)

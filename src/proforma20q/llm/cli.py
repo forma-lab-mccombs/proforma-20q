@@ -60,7 +60,7 @@ def cmd_sample(args) -> int:
                   f"{CAMERA_READY_SAMPLE_FINGERPRINT} (noise {CAMERA_READY_NOISE_FINGERPRINT}). "
                   "Expected on a different Compustat vintage or a non-canonical build; runs on "
                   "this sample are not comparable to runs on the pinned one.")
-    print("(The paper's LLM column used a different sample, drawn on the submission build, "
+    print("(The paper's LLM column used a different sample, drawn on the paper-submission build, "
           f"{SUBMISSION_SAMPLE_FINGERPRINT}; it cannot be regenerated from a camera-ready "
           "build.)")
     print("The sample files hold Compustat-derived firm identifiers: keep them out of git.")

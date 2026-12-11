@@ -6,7 +6,7 @@ again be) produced. ``write_checksums`` cannot do it -- it does not even write
 them back into the Apache-2.0 tree. It also recomputes *every* field from one
 directory, while the statistics may legitimately come from a different directory
 than the one whose md5 pins are being kept -- that is
-what happened for the submission-build file, whose release build was deleted
+what happened for the paper-submission-build file, whose release build was deleted
 before its statistics were captured. The camera-ready file has no such gap: its
 statistics were computed from the canonical camera-ready build itself (the
 internal builder's output, the same files ``checksums.json`` pins), which this

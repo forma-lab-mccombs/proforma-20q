@@ -22,13 +22,13 @@ data, train, submit.
 
 > **This is the ICAIF '26 camera-ready release.** It is built on the
 > camera-ready build (dataset tag `r14_node_optionD_indfe_val8`) and supersedes
-> the submission build, the one the paper was reviewed on. The camera-ready
-> build changes the task definition in two places, so **submission-round and
+> the paper-submission build, the one the paper was reviewed on. The camera-ready
+> build changes the task definition in two places, so **paper-submission-round and
 > camera-ready numbers are not comparable**: the sample is no longer trimmed
 > to CRSP link windows (see [No CRSP link filter](#no-crsp-link-filter)), and
-> the asinh constant `k` now targets total kurtosis 3 (the submission build
+> the asinh constant `k` now targets total kurtosis 3 (the paper-submission build
 > effectively targeted 6). Every pin, artifact and leaderboard number here is
-> from the camera-ready build. The submission release stays available at the
+> from the camera-ready build. The paper-submission release stays available at the
 > `r13` tag of this repository and of the Hugging Face repositories.
 
 ---
@@ -245,9 +245,9 @@ post-delisting quarters of linked firms, and nothing downstream read the CRSP
 columns. On the canonical (Sep-2025) vintage it removed **292,812 of 2,001,259
 raw rows (14.6%)** and 144 gvkeys entirely, and it duplicated multiply-linked
 rows. Dropping it grows the processed panel from 1,173,598 to
-**1,341,851 firm-quarters** (×1.14). The camera-ready build is a superset of the submission build: every
-submission-build tuple reappears with the identical raw value, except 2 firm-quarters at
-fiscal-year-end changes that the trim had cut. The numbers in the paper's submission round were
+**1,341,851 firm-quarters** (×1.14). The camera-ready build is a superset of the paper-submission build: every
+paper-submission-build tuple reappears with the identical raw value, except 2 firm-quarters at
+fiscal-year-end changes that the trim had cut. The numbers in the paper's paper-submission round were
 therefore scored on a different universe, and they are not comparable to
 anything here.
 
@@ -357,10 +357,10 @@ They anchor the leaderboard and let you verify your pipeline.
 |--------------|------------|-------------------------|
 | `naive`      | **seasonal random walk** — forecast for horizon *h* is the newest lagged level a whole number of years before the forecast quarter (`level_{(4−h mod 4) mod 4}`: h=1 ← `level_3`, h=2 ← `level_2`, h=3 ← `level_1`, h=4 ← `level_0`, repeating). Same-fiscal-quarter alignment; the paper's baseline anchor. Every model worth shipping beats it. | measured on the canonical camera-ready build (64 GB workstation): naive+fade together **11.3 min / 10.4 GB peak**, writing two full-coverage 617M-row forecasts (~3.2 GB each) |
 | `fade`       | AR(1) / fade-to-mean — one `(ρ_{i,h}, b_{i,h})` per **(item, horizon)** pair (1,560 closed-form OLS fits on train+val), so each item fades toward its mean at its own speed. | ″ |
-| `elasticnet` | per-horizon `(alpha, l1_ratio)` cross-validated on `niq` over 2002–2009 and reused across all 78 targets; refits on train+val. | **hours.** Measured one refit at submission-build train size (578,831 × 985; the camera-ready build's is ~15% larger): 5.3 s at h=1, 1.8 s at h=20 → ~1–2 h for the 1,560 refits, plus ~1 h for the 840-fit CV grid (42 combos × 20 horizons) |
-| `linear`     | plain OLS per (target, horizon). | **the most expensive of the four, not the cheapest.** Measured one fit at submission-build train size: 32.5 s at h=1, 15.2 s at h=20 → **7–14 h** for 1,560 fits. OLS solves by SVD; coordinate descent with an L1 penalty is ~6× faster here |
+| `elasticnet` | per-horizon `(alpha, l1_ratio)` cross-validated on `niq` over 2002–2009 and reused across all 78 targets; refits on train+val. | **hours.** Measured one refit at paper-submission-build train size (578,831 × 985; the camera-ready build's is ~15% larger): 5.3 s at h=1, 1.8 s at h=20 → ~1–2 h for the 1,560 refits, plus ~1 h for the 840-fit CV grid (42 combos × 20 horizons) |
+| `linear`     | plain OLS per (target, horizon). | **the most expensive of the four, not the cheapest.** Measured one fit at paper-submission-build train size: 32.5 s at h=1, 15.2 s at h=20 → **7–14 h** for 1,560 fits. OLS solves by SVD; coordinate descent with an L1 penalty is ~6× faster here |
 
-Both linear-family baselines peaked at ~10 GB RSS in that (submission-build, fewer-core)
+Both linear-family baselines peaked at ~10 GB RSS in that (paper-submission-build, fewer-core)
 measurement. **ElasticNet's memory scales with your core count.** Its CV grid
 runs with `n_jobs=-1`, and each worker holds its own ~2.4 GB copy of the
 camera-ready fold. On a 32-thread, 64 GB workstation it ran out of memory within two
@@ -579,7 +579,7 @@ models:
 ```
 
 **Comparing with the paper's LLM column: not directly.** The paper's LLM column
-was elicited on the paper's LLM sample, drawn on the submission build
+was elicited on the paper's LLM sample, drawn on the paper-submission build
 (fingerprint `5715abbe3f9f5c3f`, 2,103 origins), and then re-scored on the
 camera-ready build. This package draws the camera-ready LLM sample from your
 camera-ready build (`6959e3be8c6674fa`): a new sample of 2,081 origins that
@@ -768,7 +768,7 @@ cells, yet still occupy grid positions the bitmap counts through.
 > gives R² **0.314882** / MAE **0.407663**, against **0.314885** / **0.407668**
 > on the canonical build itself. Those are sixth-decimal moves, well inside the
 > precision the paper reports. Dropping the mask and scoring on your own model's
-> coverage would instead change the sample itself. (On the submission build, a vintage
+> coverage would instead change the sample itself. (On the paper-submission build, a vintage
 > with 0.24% test-row drift realigned 99.74% of cells, with the same
 > sixth-decimal outcome.)
 

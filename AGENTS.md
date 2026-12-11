@@ -81,8 +81,8 @@ Two specific traps:
 ## 3. Resource preconditions — check before launching, not after
 
 Measured on the canonical camera-ready build (1970–2024, untrimmed panel) on a
-64 GB workstation, except the download (measured on the submission build) and
-the linear family (submission-build timings, on a train split ~15% smaller than
+64 GB workstation, except the download (measured on the paper-submission build) and
+the linear family (paper-submission-build timings, on a train split ~15% smaller than
 the camera-ready build's):
 
 | step | wall | peak RSS |

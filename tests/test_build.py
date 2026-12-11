@@ -103,7 +103,7 @@ def test_short_history_firm_does_not_crash_build(tmp_path):
     build. The old shift `raw_vals[:n-lag]` trimmed from the wrong end once the lag
     exceeded a firm's history (n-lag < 0), raising a broadcast error during panel
     construction; the pandas-`shift` port fixes it. Late-entry firms hit this in
-    the real submission-build test split. (Deep-lag values are later imputed, so this is a
+    the real paper-submission-build test split. (Deep-lag values are later imputed, so this is a
     crash-regression guard, not a NaN assertion.)"""
     raw = synthetic_raw()
     short = "00007"
@@ -443,7 +443,7 @@ def test_calculate_k_targets_total_kurtosis():
     rng = np.random.default_rng(0)
     vals = pd.Series(rng.standard_t(2.5, 20_000) * 50.0)
 
-    def legacy(v):  # the submission-build implementation, verbatim
+    def legacy(v):  # the paper-submission-build implementation, verbatim
         best_k, best_diff = 1.0, float("inf")
         for k in np.logspace(-2, 3, num=250):
             kurt = pd.Series(transform(v, k)).kurtosis()
