@@ -473,7 +473,7 @@ def test_k_target_is_read_from_the_task_definition_and_validated():
             k_target_total_kurtosis({"k_target_total_kurtosis": bad})
 
 
-def test_build_refuses_the_pre_r14_crsp_trimmed_panel(tmp_path):
+def test_build_refuses_the_pre_camera_ready_crsp_trimmed_panel(tmp_path):
     """A panel carrying `permno` is the pre-camera-ready link-window-trimmed panel: a
     different universe that would still look canonical, so it is refused."""
     import pytest

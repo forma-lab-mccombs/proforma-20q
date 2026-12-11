@@ -63,7 +63,8 @@ CAMERA_READY_POOL_N_FIRMS = 13299
 
 # The paper's LLM sample (used in the camera-ready LLM column): drawn on the
 # submission build, then re-scored on the camera-ready build without
-# re-querying (companion repo README, "The LLM column on R14"). Recorded for
+# re-querying (companion repo README, "The LLM column on the camera-ready
+# build"). Recorded for
 # reference; this package cannot regenerate it from a camera-ready build.
 SUBMISSION_SAMPLE_FINGERPRINT = "5715abbe3f9f5c3f"
 SUBMISSION_NOISE_FINGERPRINT = "cec4a58adfcda085"
