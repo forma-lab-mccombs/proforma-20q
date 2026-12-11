@@ -1,0 +1,1055 @@
+"""Nothing a provider returns is ever lost: the raw-payload archive, saved
+batch outputs, answered-but-unparsed replies, ``llm reparse``, durability and
+secrets. Fake transports only -- no network, no keys, no spend."""
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+httpx = pytest.importorskip("httpx")
+
+from llm_synth import TAG, write_build, no_network  # noqa: F401,E402
+
+from proforma20q.llm import archive as A  # noqa: E402
+from proforma20q.llm import providers as PV  # noqa: E402
+from proforma20q.llm import run as R  # noqa: E402
+from proforma20q.llm.cost import summarize_cost  # noqa: E402
+from proforma20q.llm.identities import PRIMITIVES  # noqa: E402
+from proforma20q.llm.sample import draw_llm_sample, write_sample  # noqa: E402
+from proforma20q.llm.score import build_forecast  # noqa: E402
+
+GPT = "gpt-test-model-1"
+CLAUDE = "claude-test-model-1"
+
+
+def _answer(max_h: int = 20) -> str:
+    body = ", ".join(f"{a}=100" for a in PRIMITIVES)
+    return "\n".join(f"Q{h}: {body}" for h in range(1, max_h + 1))
+
+
+ANSWER = _answer()
+USAGE = {"prompt_tokens": 1000, "completion_tokens": 2000}
+
+
+def chat_body(text=ANSWER, finish="stop", **message):
+    return {"id": "chatcmpl-1", "object": "chat.completion",
+            "choices": [{"index": 0, "finish_reason": finish,
+                         "message": {"role": "assistant", "content": text, **message}}],
+            "usage": dict(USAGE)}
+
+
+@pytest.fixture()
+def build(tmp_path):
+    pdir, tup = write_build(tmp_path / "processed", n_firms=15)
+    s = draw_llm_sample(pdir, TAG, n_firms=4, noise_n=3)
+    sp = write_sample(s.sample, tmp_path / "sample.csv")
+    return pdir, tup, s, sp, tmp_path
+
+
+def _cfg(build, **kw):
+    pdir, _tup, _s, sp, tmp = build
+    return R.RunConfig(processed=str(pdir), tag=TAG, sample=str(sp), out=str(tmp / "runs"), **kw)
+
+
+def _run_dir(build, model):
+    return R.run_dir_for(build[4] / "runs", "unstructured", model)
+
+
+def _n_origins(build) -> int:
+    return len(R.prepare_origins(R.BuildPaths.resolve(build[0], TAG), build[2].sample)[0])
+
+
+def _client(handler):
+    return httpx.Client(transport=httpx.MockTransport(handler))
+
+
+def openai_sync(respond, **kw):
+    """An OpenAIProvider whose every sync call is answered by ``respond(n, request)``
+    (n = 1, 2, ...). ``provider.calls`` counts the requests that reached the wire."""
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        out = respond(len(calls), req)
+        return out if isinstance(out, httpx.Response) else httpx.Response(200, json=out)
+
+    kw.setdefault("api_key", "sk-test-key-0001")
+    p = PV.OpenAIProvider(model=GPT, http_client=_client(handler), **kw)
+    p._sleep = lambda s: None
+    p.calls = calls
+    return p
+
+
+def no_calls(model=GPT):
+    def handler(req):
+        raise AssertionError(f"unexpected request {req.method} {req.url}")
+    cls = PV.OpenAIProvider if model == GPT else PV.AnthropicProvider
+    return cls(model=model, api_key="sk-test-key-0001", http_client=_client(handler))
+
+
+def _raw(run_dir):
+    return R.read_archive(run_dir / R.RAW_RESPONSES)
+
+
+def _resp(run_dir):
+    return R.read_archive(run_dir / R.RESPONSES)
+
+
+# ---------------------------------------------------------------------------
+# 1. the raw payload is on disk before anything is extracted from it
+# ---------------------------------------------------------------------------
+def test_sync_raw_payload_is_archived_verbatim_and_linked(build):
+    body = chat_body(logprobs=None, some_new_field={"nested": [1, 2.5, "x y"]})
+    p = openai_sync(lambda n, req: body)
+    R.run(_cfg(build, mode="sync", limit=3), p)
+    run_dir = _run_dir(build, GPT)
+    raws, recs = _raw(run_dir), _resp(run_dir)
+    assert len(raws) == len(recs) == 3
+    for raw, rec in zip(raws, recs):
+        assert raw["raw"] == body                                   # exactly as received
+        assert raw["http_status"] == 200 and raw["batch_id"] is None and raw["kind"] == "sync"
+        assert raw["custom_id"] == rec["custom_id"] and raw["ts"] and raw["outcome"] == "final"
+        assert rec["raw_id"] == raw["raw_id"] and rec["http_status"] == 200
+        assert rec["completion"] == ANSWER and rec["unparsed"] is False
+    assert len({r["raw_id"] for r in raws}) == 3
+
+
+def test_raw_record_is_written_before_parsing_and_survives_a_parser_crash(build, monkeypatch):
+    run_dir = _run_dir(build, GPT)
+    seen_at_parse = []
+
+    def exploding_parser(self, custom_id, body):
+        # the payload being parsed is ALREADY on disk
+        seen_at_parse.append([r["custom_id"] for r in _raw(run_dir)])
+        assert seen_at_parse[-1][-1] == custom_id
+        raise KeyError("a field the parser assumed")
+
+    monkeypatch.setattr(PV.OpenAIProvider, "parse_body", exploding_parser)
+    p = openai_sync(lambda n, req: chat_body())
+    s = R.run(_cfg(build, mode="sync", limit=2), p)
+    assert [len(x) for x in seen_at_parse] == [1, 2]
+    raws, recs = _raw(run_dir), _resp(run_dir)
+    assert [r["raw"] for r in raws] == [chat_body(), chat_body()]       # nothing lost
+    assert all(r["unparsed"] and "parser raised KeyError" in r["error"] for r in recs)
+    assert [r["raw_id"] for r in recs] == [r["raw_id"] for r in raws]
+    assert s["answered_unparsed"] == 2 and s["answered"] == 2
+
+
+def test_error_and_retried_responses_are_archived_too(build):
+    def respond(n, req):
+        if n == 1:
+            return httpx.Response(429, json={"error": {"message": "slow down"}})
+        if n == 2:
+            return httpx.Response(400, json={"error": {"message": "bad request"}})
+        return chat_body()
+
+    p = openai_sync(respond)
+    R.run(_cfg(build, mode="sync", limit=2), p)
+    run_dir = _run_dir(build, GPT)
+    raws, recs = _raw(run_dir), _resp(run_dir)
+    assert [(r["http_status"], r["outcome"]) for r in raws] == [
+        (429, "retried"), (400, "failed"), (200, "final")]
+    assert raws[0]["raw"] == {"error": {"message": "slow down"}}
+    assert raws[0]["custom_id"] == raws[1]["custom_id"] == recs[0]["custom_id"]
+    assert recs[0]["completion"] is None and "HTTP 400" in recs[0]["error"]
+    assert recs[0]["raw_id"] == raws[1]["raw_id"] and recs[0]["http_status"] == 400
+    assert not R.answered(recs[0]) and R.answered(recs[1])           # the 400 is retried
+
+
+def test_non_json_200_body_is_kept_and_not_resent(build):
+    p = openai_sync(lambda n, req: httpx.Response(200, text="<html>gateway says hi</html>"))
+    s = R.run(_cfg(build, mode="sync", limit=1), p)
+    run_dir = _run_dir(build, GPT)
+    assert _raw(run_dir)[0]["raw"] == "<html>gateway says hi</html>"
+    assert s["answered_unparsed"] == 1
+    p2 = openai_sync(lambda n, req: chat_body())
+    R.run(_cfg(build, mode="sync", limit=1), p2)
+    assert _resp(run_dir)[0]["custom_id"] not in {r["custom_id"] for r in _raw(run_dir)[1:]}
+
+
+# ---------------------------------------------------------------------------
+# 3. answered-but-unparsed: never re-sent; reparse recovers it
+# ---------------------------------------------------------------------------
+def wrapped_body():
+    """A reply in a shape the parser has never seen (a gateway envelope)."""
+    return {"gateway": "v9", "result": {"answer_text": ANSWER, "why": "stop"},
+            "billing": {"in": 1000, "out": 2000}}
+
+
+def _teach_parser(monkeypatch):
+    original = PV.OpenAIProvider.parse_body
+
+    def parse_body(self, custom_id, body):
+        if isinstance(body, dict) and "result" in body and "gateway" in body:
+            return PV.Completion(custom_id, body["result"]["answer_text"], None,
+                                 {"input_tokens": body["billing"]["in"],
+                                  "output_tokens": body["billing"]["out"],
+                                  "cache_creation_input_tokens": 0,
+                                  "cache_read_input_tokens": 0}, None, body["result"]["why"])
+        return original(self, custom_id, body)
+
+    monkeypatch.setattr(PV.OpenAIProvider, "parse_body", parse_body)
+
+
+def test_unparsed_reply_is_not_resent_and_reparse_recovers_it(build, monkeypatch, capsys):
+    from proforma20q.cli import main
+    pdir, _tup, _s, sp, _tmp = build
+    n = _n_origins(build)
+    run_dir = _run_dir(build, GPT)
+    p = openai_sync(lambda i, req: wrapped_body())
+    s = R.run(_cfg(build, mode="sync"), p)
+    out = capsys.readouterr().out
+    assert len(p.calls) == n and s["answered_unparsed"] == n and s["answered"] == n
+    assert "WARNING" in out and "NOT be sent again" in out
+    assert str(run_dir / R.RAW_RESPONSES) in out and "llm reparse" in out
+    recs = _resp(run_dir)
+    assert all(r["unparsed"] and r["completion"] is None for r in recs)
+    assert all(r["error"].startswith(PV.UNPARSED) for r in recs)
+
+    # a rerun sends nothing: the provider DID answer
+    again = no_calls()
+    s2 = R.run(_cfg(build, mode="sync"), again)
+    assert s2["n_todo"] == 0 and s2["already_done"] == n
+    # ... and neither does a batch run
+    R.run(_cfg(build, mode="batch"), no_calls())
+
+    # score lists them under their own reason, loudly
+    _df, rep = build_forecast(run_dir, pdir, TAG, sp)
+    assert rep["origins_dropped"] == {"answered_unparsed": n} and rep["n_origins_scored"] == 0
+    assert "NOT be sent again" in capsys.readouterr().out
+
+    # reparse with the unchanged parser: still unparsed, exit 1, nothing appended
+    assert main(["llm", "reparse", "--run-dir", str(run_dir)]) == 1
+    assert len(_resp(run_dir)) == n
+
+    # teach the parser the shape; reparse offline (no key, sockets disabled)
+    _teach_parser(monkeypatch)
+    assert main(["llm", "reparse", "--run-dir", str(run_dir)]) == 0
+    recs = _resp(run_dir)
+    assert len(recs) == 2 * n and len(_raw(run_dir)) == n            # appended, nothing rewritten
+    new = recs[n:]
+    assert all(r["reparsed"] and r["completion"] == ANSWER and not r["unparsed"] for r in new)
+    assert {r["raw_id"] for r in new} == {r["raw_id"] for r in recs[:n]}
+    assert all(r["usage"]["output_tokens"] == 2000 for r in new)
+    _df, rep = build_forecast(run_dir, pdir, TAG, sp)
+    assert rep["origins_dropped"] == {} and rep["n_origins_scored"] == n
+
+    # each call is billed once, with the usage the fixed parser read
+    c = summarize_cost(recs, GPT)
+    assert c["billed_calls"] == n and c["tokens"]["output_tokens"] == 2000 * n
+    # idempotent, and still nothing to send
+    assert R.reparse(run_dir)["recovered"] == 0 and len(_resp(run_dir)) == 2 * n
+    assert R.run(_cfg(build, mode="sync"), no_calls())["n_todo"] == 0
+
+
+def test_a_truly_empty_reply_is_still_retried(build):
+    p = openai_sync(lambda i, req: chat_body(text="", finish="length"))
+    s = R.run(_cfg(build, mode="sync", limit=2), p)
+    run_dir = _run_dir(build, GPT)
+    recs = _resp(run_dir)
+    assert s["answered"] == 0 and s["answered_unparsed"] == 0
+    assert all(not r["unparsed"] and r["error"] == PV.NO_TEXT for r in recs)
+    assert len(_raw(run_dir)) == 2                                    # kept all the same
+    p2 = openai_sync(lambda i, req: chat_body())
+    s2 = R.run(_cfg(build, mode="sync", limit=2), p2)
+    assert len(p2.calls) == 2 and s2["answered"] == 2
+    assert {r["custom_id"] for r in _resp(run_dir)[2:]} == {r["custom_id"] for r in recs}
+
+
+def test_resend_unparsed_releases_after_inspection(build):
+    p = openai_sync(lambda i, req: wrapped_body())
+    R.run(_cfg(build, mode="sync", limit=2), p)
+    run_dir = _run_dir(build, GPT)
+    out = R.reparse(run_dir, resend_unparsed=True)
+    assert out["released_for_resend"] == 2 and out["still_unparsed"] == 0
+    assert len(_resp(run_dir)) == 4 and len(_raw(run_dir)) == 2       # nothing deleted
+    p2 = openai_sync(lambda i, req: chat_body())
+    s = R.run(_cfg(build, mode="sync", limit=2), p2)
+    assert len(p2.calls) == 2 and s["answered_unparsed"] == 0
+    assert {r["custom_id"] for r in _resp(run_dir)[4:]} == {r["custom_id"] for r in _resp(run_dir)[:2]}
+
+
+def test_reparse_releases_a_reply_the_fixed_parser_finds_empty(build, monkeypatch):
+    p = openai_sync(lambda i, req: {"gateway": "v9", "result": None})
+    R.run(_cfg(build, mode="sync", limit=1), p)
+    run_dir = _run_dir(build, GPT)
+    assert _resp(run_dir)[0]["unparsed"]
+    original = PV.OpenAIProvider.parse_body
+    monkeypatch.setattr(PV.OpenAIProvider, "parse_body", lambda self, cid, body: (
+        PV.Completion(cid, error=PV.NO_TEXT) if body.get("gateway") else original(self, cid, body)))
+    out = R.reparse(run_dir)
+    assert out["released_for_resend"] == 1 and out["recovered"] == 0
+    assert R.successful(_resp(run_dir)) == {}                          # sent again by the next run
+
+
+def test_reparse_all_updates_changed_fields_and_never_trades_text_for_none(build, monkeypatch):
+    p = openai_sync(lambda i, req: chat_body())
+    R.run(_cfg(build, mode="sync", limit=2), p)
+    run_dir = _run_dir(build, GPT)
+    assert R.reparse(run_dir, everything=True)["unchanged"] == 2
+    original = PV.OpenAIProvider.parse_body
+
+    def better(self, cid, body):                 # a fix that reads more of the payload
+        c = original(self, cid, body)
+        c.thinking = "now extracted"
+        return c
+    monkeypatch.setattr(PV.OpenAIProvider, "parse_body", better)
+    assert R.reparse(run_dir, everything=True)["changed"] == 2
+    recs = _resp(run_dir)
+    assert len(recs) == 4 and all(r["thinking"] == "now extracted" for r in recs[2:])
+    assert summarize_cost(recs, GPT)["billed_calls"] == 2
+    # a regressed parser cannot un-answer what was answered
+    monkeypatch.setattr(PV.OpenAIProvider, "parse_body",
+                        lambda self, cid, body: PV.Completion(cid, error=PV.NO_TEXT))
+    out = R.reparse(run_dir, everything=True)
+    assert out["changed"] == 0 and len(_resp(run_dir)) == 4
+    assert len(R.successful(_resp(run_dir))) == 2
+
+
+# ---------------------------------------------------------------------------
+# 2. batch outputs are saved before they are parsed
+# ---------------------------------------------------------------------------
+def _msg_line(cid, text=ANSWER):
+    return {"custom_id": cid, "result": {"type": "succeeded", "message": {
+        "id": "msg_1", "role": "assistant", "stop_reason": "end_turn",
+        "content": [{"type": "thinking", "thinking": "hm hm", "signature": "s"},
+                    {"type": "text", "text": text}],
+        "usage": {"input_tokens": 1000, "output_tokens": 2000,
+                  "cache_read_input_tokens": 500, "cache_creation_input_tokens": 0}}}}
+
+
+class AnthropicBatchWire:
+    """Message Batches API over a mock transport: create, retrieve, results."""
+
+    def __init__(self, make_line=_msg_line, api_key="sk-test-key-0001"):
+        self.make_line = make_line
+        self.submits: list[list[str]] = []
+        self.polls = self.downloads = 0
+        self.served: dict[str, bytes] = {}
+        self.provider = PV.AnthropicProvider(model=CLAUDE, api_key=api_key, poll_secs=0,
+                                             http_client=_client(self.handle))
+        self.provider._sleep = lambda s: None
+
+    def handle(self, req):
+        path = req.url.path
+        if req.method == "POST" and path == "/v1/messages/batches":
+            self.submits.append([r["custom_id"] for r in json.loads(req.content)["requests"]])
+            return httpx.Response(200, json={"id": f"msgbatch_{len(self.submits)}",
+                                             "processing_status": "in_progress"})
+        if req.method == "GET" and path.endswith("/results"):
+            self.downloads += 1
+            bid = path.split("/")[-2]
+            ids = self.submits[int(bid.split("_")[1]) - 1]
+            body = "".join(json.dumps(self.make_line(cid), ensure_ascii=False) + "\n"
+                           for cid in ids).encode("utf-8")
+            self.served[bid] = body
+            return httpx.Response(200, content=body)
+        if req.method == "GET" and "/v1/messages/batches/" in path:
+            self.polls += 1
+            bid = path.rsplit("/", 1)[1]
+            return httpx.Response(200, json={
+                "id": bid, "processing_status": "ended", "request_counts": {"succeeded": 1},
+                "results_url": f"https://api.anthropic.com/v1/messages/batches/{bid}/results"})
+        raise AssertionError(f"unexpected {req.method} {req.url}")
+
+
+def test_batch_output_is_saved_verbatim_then_parsed_from_the_file(build):
+    wire = AnthropicBatchWire()
+    s = R.run(_cfg(build, mode="batch"), wire.provider)
+    n = _n_origins(build)
+    run_dir = _run_dir(build, CLAUDE)
+    saved = run_dir / "batch_output__msgbatch_1.jsonl"
+    assert saved.read_bytes() == wire.served["msgbatch_1"]             # byte for byte
+    assert not list(run_dir.glob("*.part")) and wire.downloads == 1
+    raws, recs = _raw(run_dir), _resp(run_dir)
+    assert len(raws) == len(recs) == n == s["answered"]
+    by_cid = {r["custom_id"]: r for r in raws}
+    for i, rec in enumerate(recs):
+        raw = by_cid[rec["custom_id"]]
+        assert raw["raw"] == _msg_line(rec["custom_id"]) and raw["batch_id"] == "msgbatch_1"
+        assert raw["kind"] == "batch" and raw["source"] == f"{saved.name}:{i + 1}"
+        assert rec["raw_id"] == raw["raw_id"] and rec["batch_id"] == "msgbatch_1"
+        assert rec["completion"] == ANSWER and rec["thinking"] == "hm hm"
+    b = json.loads((run_dir / R.BATCH_SIDECAR).read_text())["batches"][0]
+    assert b["collected"] and b["output_files"] == [saved.name] and b["n_succeeded"] == n
+    assert b["final_status"]["processing_status"] == "ended"           # the provider's own object
+
+    # a rerun neither downloads nor writes anything again
+    R.run(_cfg(build, mode="batch"), wire.provider)
+    assert wire.downloads == 1 and len(wire.submits) == 1
+    assert len(_raw(run_dir)) == len(_resp(run_dir)) == n
+
+
+def test_interrupted_collection_resumes_from_the_saved_file(build, monkeypatch):
+    wire = AnthropicBatchWire()
+    n = _n_origins(build)
+    real_write = R.Archive.write
+    calls = {"n": 0}
+
+    def dying_write(self, origin, c, batch_id=None, **extra):
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise KeyboardInterrupt("killed mid-collection")
+        return real_write(self, origin, c, batch_id=batch_id, **extra)
+
+    monkeypatch.setattr(R.Archive, "write", dying_write)
+    with pytest.raises(KeyboardInterrupt):
+        R.run(_cfg(build, mode="batch"), wire.provider)
+    run_dir = _run_dir(build, CLAUDE)
+    saved = run_dir / "batch_output__msgbatch_1.jsonl"
+    assert saved.exists() and len(_resp(run_dir)) == 2 and len(_raw(run_dir)) == 3
+    b = json.loads((run_dir / R.BATCH_SIDECAR).read_text())["batches"][0]
+    assert not b["collected"] and b["output_files"] == [saved.name]
+    orphan_raw_id = _raw(run_dir)[2]["raw_id"]
+
+    monkeypatch.setattr(R.Archive, "write", real_write)
+    polls = wire.polls
+    s = R.run(_cfg(build, mode="batch"), wire.provider)                # resumes from disk
+    assert wire.downloads == 1 and wire.polls == polls and len(wire.submits) == 1
+    raws, recs = _raw(run_dir), _resp(run_dir)
+    assert len(raws) == len(recs) == n and s["answered"] == n
+    assert len({r["custom_id"] for r in recs}) == n == len({r["custom_id"] for r in raws})
+    assert recs[2]["raw_id"] == orphan_raw_id                          # the raw record reused
+    b = json.loads((run_dir / R.BATCH_SIDECAR).read_text())["batches"][0]
+    assert b["collected"] and b["n_succeeded"] == n
+    assert summarize_cost(recs, CLAUDE)["billed_calls"] == n
+
+
+def test_download_interrupted_before_the_sidecar_is_updated_is_not_repeated(build, monkeypatch):
+    wire = AnthropicBatchWire()
+    real = R._collect
+    monkeypatch.setattr(R, "_collect", lambda *a, **k: (_ for _ in ()).throw(KeyboardInterrupt()))
+    with pytest.raises(KeyboardInterrupt):
+        R.run(_cfg(build, mode="batch"), wire.provider)
+    run_dir = _run_dir(build, CLAUDE)
+    sc = json.loads((run_dir / R.BATCH_SIDECAR).read_text())
+    sc["batches"][0].pop("output_files")                # as if killed right after the download
+    (run_dir / R.BATCH_SIDECAR).write_text(json.dumps(sc))
+    monkeypatch.setattr(R, "_collect", real)
+    s = R.run(_cfg(build, mode="batch"), wire.provider)
+    assert wire.downloads == 1 and s["answered"] == _n_origins(build)
+
+
+def test_unknown_batch_result_shape_is_unparsed_and_never_resubmitted(build, monkeypatch, capsys):
+    def odd(cid):                                       # an answer in a result type we do not know
+        return {"custom_id": cid, "result": {"type": "completed_v2", "output": {"text": ANSWER}}}
+    wire = AnthropicBatchWire(make_line=odd)
+    n = _n_origins(build)
+    s = R.run(_cfg(build, mode="batch"), wire.provider)
+    run_dir = _run_dir(build, CLAUDE)
+    assert s["answered_unparsed"] == n and "NOT be sent again" in capsys.readouterr().out
+    b = json.loads((run_dir / R.BATCH_SIDECAR).read_text())["batches"][0]
+    assert b["collected"] and b["n_unparsed"] == n and b["n_succeeded"] == 0
+    R.run(_cfg(build, mode="batch"), wire.provider)
+    assert len(wire.submits) == 1                                      # not resubmitted
+
+    original = PV.AnthropicProvider.parse_batch_line.__func__
+
+    def taught(cls, obj):
+        r = obj.get("result") or {}
+        if r.get("type") == "completed_v2":
+            return PV.Completion(obj["custom_id"], r["output"]["text"], stop_reason="end_turn")
+        return original(cls, obj)
+    monkeypatch.setattr(PV.AnthropicProvider, "parse_batch_line", classmethod(taught))
+    out = R.reparse(run_dir)
+    assert out["recovered"] == n and out["still_unparsed"] == 0
+    _df, rep = build_forecast(run_dir, build[0], TAG, build[3])
+    assert rep["n_origins_scored"] == n
+
+
+def test_unattributable_batch_lines_block_resubmission(build, monkeypatch):
+    """Lines without a usable custom_id: the batch stays uncollected (its
+    origins are NOT resubmitted) and a rerun re-parses the saved file."""
+    def wrapped(cid):                                   # a gateway renamed the id field
+        line = _msg_line(cid)
+        return {"request_ref": line["custom_id"], "result": line["result"]}
+    wire = AnthropicBatchWire(make_line=wrapped)
+    n = _n_origins(build)
+    with pytest.raises(SystemExit, match="could not be matched"):
+        R.run(_cfg(build, mode="batch"), wire.provider)
+    run_dir = _run_dir(build, CLAUDE)
+    saved = run_dir / "batch_output__msgbatch_1.jsonl"
+    assert saved.read_bytes() == wire.served["msgbatch_1"]             # nothing lost
+    b = json.loads((run_dir / R.BATCH_SIDECAR).read_text())["batches"][0]
+    assert not b["collected"] and b["collect_blocked"]["n_unattributed"] == n
+    with pytest.raises(SystemExit, match="could not be matched"):      # still blocked,
+        R.run(_cfg(build, mode="batch"), wire.provider)                # still not resubmitted
+    with pytest.raises(SystemExit, match="uncollected batch"):
+        R.run(_cfg(build, mode="sync"), wire.provider)
+    assert len(wire.submits) == 1 and wire.downloads == 1 and _resp(run_dir) == []
+
+    # teach the parser where the id lives: the rerun reads the SAVED file
+    monkeypatch.setattr(PV.AnthropicProvider, "batch_line_id",
+                        staticmethod(lambda obj: obj.get("custom_id") or obj.get("request_ref")))
+    monkeypatch.setattr(PV.AnthropicProvider, "parse_batch_line", classmethod(
+        lambda cls, obj: cls.parse_message(obj.get("request_ref"), obj["result"]["message"])))
+    polls = wire.polls
+    s = R.run(_cfg(build, mode="batch"), wire.provider)
+    assert s["answered"] == n and wire.downloads == 1 and wire.polls == polls
+    assert len(wire.submits) == 1 and len(_resp(run_dir)) == len(_raw(run_dir)) == n
+    b = json.loads((run_dir / R.BATCH_SIDECAR).read_text())["batches"][0]
+    assert b["collected"] and "collect_blocked" not in b
+
+
+def test_openai_batch_saves_output_and_error_files(build):
+    state = {"submits": [], "gets": []}
+
+    def handler(req):
+        path = req.url.path
+        if req.method == "POST" and path == "/v1/files":
+            body = req.content.decode("utf-8", "replace")
+            ids = [json.loads(x)["custom_id"] for x in body.splitlines() if x.startswith('{"custom_id"')]
+            state["submits"].append(ids)
+            return httpx.Response(200, json={"id": "file-in"})
+        if req.method == "POST" and path == "/v1/batches":
+            return httpx.Response(200, json={"id": "batch_7", "status": "validating"})
+        if req.method == "GET" and path == "/v1/batches/batch_7":
+            return httpx.Response(200, json={"id": "batch_7", "status": "completed",
+                                             "output_file_id": "file-out",
+                                             "error_file_id": "file-err"})
+        state["gets"].append(path)
+        ids = state["submits"][0]
+        if path == "/v1/files/file-out/content":
+            lines = [{"id": f"br_{i}", "custom_id": cid, "error": None,
+                      "response": {"status_code": 200, "request_id": "r",
+                                   "body": chat_body() if i else {"choices": [{"message": {
+                                       "role": "assistant", "content": None,
+                                       "tool_calls": [{"id": "t", "type": "function"}]},
+                                       "finish_reason": "tool_calls"}], "usage": dict(USAGE)}}}
+                     for i, cid in enumerate(ids[:-1])]
+        elif path == "/v1/files/file-err/content":
+            lines = [{"id": "br_e", "custom_id": ids[-1], "response": {
+                "status_code": 429, "body": {"error": {"message": "rate"}}}, "error": None}]
+        else:
+            raise AssertionError(f"unexpected {req.method} {req.url}")
+        state[path] = "".join(json.dumps(x) + "\n" for x in lines).encode()
+        return httpx.Response(200, content=state[path])
+
+    p = PV.OpenAIProvider(model=GPT, api_key="sk-test-key-0001", http_client=_client(handler),
+                          poll_secs=0)
+    p._sleep = lambda s: None
+    n = _n_origins(build)
+    s = R.run(_cfg(build, mode="batch"), p)
+    run_dir = _run_dir(build, GPT)
+    assert (run_dir / "batch_output__batch_7.jsonl").read_bytes() == state["/v1/files/file-out/content"]
+    assert (run_dir / "batch_errors__batch_7.jsonl").read_bytes() == state["/v1/files/file-err/content"]
+    recs = {r["custom_id"]: r for r in _resp(run_dir)}
+    ids = state["submits"][0]
+    assert len(recs) == len(_raw(run_dir)) == n
+    assert recs[ids[0]]["unparsed"] and "message.tool_calls" in recs[ids[0]]["error"]
+    assert recs[ids[-1]]["error"] == "HTTP 429: rate" and recs[ids[-1]]["http_status"] == 429
+    assert not R.answered(recs[ids[-1]])
+    assert s["answered"] == n - 1 and s["answered_unparsed"] == 1
+    b = json.loads((run_dir / R.BATCH_SIDECAR).read_text())["batches"][0]
+    assert b["output_files"] == ["batch_output__batch_7.jsonl", "batch_errors__batch_7.jsonl"]
+    assert (b["n_succeeded"], b["n_errored"], b["n_unparsed"]) == (n - 2, 1, 1)
+    # the next run resubmits ONLY the request that failed -- not the unparsed one
+    R.run(_cfg(build, mode="batch", wait=False), p)
+    assert state["submits"][1] == [ids[-1]] and len(state["gets"]) == 2
+
+
+def test_download_retries_keeps_stale_parts_and_skips_existing_files(tmp_path):
+    hits = {"n": 0}
+
+    def handler(req):
+        hits["n"] += 1
+        if hits["n"] == 1:
+            return httpx.Response(503)
+        return httpx.Response(200, content=b'{"custom_id": "a"}\n{"custom_id": "b"}')
+
+    p = PV.OpenAIProvider(model=GPT, api_key="sk-test-key-0001", http_client=_client(handler),
+                          poll_secs=0)
+    p._sleep = lambda s: None
+    stale = tmp_path / "batch_output__b1.jsonl.part"
+    stale.write_bytes(b"half a downl")
+    names = p.download_batch_outputs("b1", {"output_file_id": "f1"}, tmp_path)
+    assert names == ["batch_output__b1.jsonl"] and hits["n"] == 2
+    assert (tmp_path / names[0]).read_bytes() == b'{"custom_id": "a"}\n{"custom_id": "b"}'
+    kept = list(tmp_path.glob("batch_output__b1.jsonl.part.*.bak"))
+    assert len(kept) == 1 and kept[0].read_bytes() == b"half a downl" and not stale.exists()
+    assert p.download_batch_outputs("b1", {"output_file_id": "f1"}, tmp_path) == names
+    assert hits["n"] == 2                                              # already on disk
+
+
+# ---------------------------------------------------------------------------
+# an interrupted sync run: the reply is in the raw archive, so it is adopted
+# ---------------------------------------------------------------------------
+def test_reply_archived_raw_but_not_extracted_is_adopted_not_resent(build, monkeypatch, capsys):
+    n = _n_origins(build)
+    real_write = R.Archive.write
+    calls = {"n": 0}
+
+    def dying_write(self, origin, c, batch_id=None, **extra):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise KeyboardInterrupt("killed between the two appends")
+        return real_write(self, origin, c, batch_id=batch_id, **extra)
+
+    monkeypatch.setattr(R.Archive, "write", dying_write)
+    p = openai_sync(lambda i, req: chat_body())
+    with pytest.raises(KeyboardInterrupt):
+        R.run(_cfg(build, mode="sync"), p)
+    run_dir = _run_dir(build, GPT)
+    assert len(p.calls) == 2 and len(_raw(run_dir)) == 2 and len(_resp(run_dir)) == 1
+    assert R.reparse(run_dir)["orphans"] == 1
+
+    monkeypatch.setattr(R.Archive, "write", real_write)
+    p2 = openai_sync(lambda i, req: chat_body())
+    s = R.run(_cfg(build, mode="sync"), p2)
+    assert "adopted 1" in capsys.readouterr().out
+    assert len(p2.calls) == n - 2 and s["already_done"] == 2 and s["answered"] == n
+    recs = _resp(run_dir)
+    assert recs[1]["adopted"] and recs[1]["raw_id"] == _raw(run_dir)[1]["raw_id"]
+    assert len({r["custom_id"] for r in recs}) == len(recs) == n
+    assert R.run(_cfg(build, mode="sync"), no_calls())["n_todo"] == 0   # adopted only once
+
+
+def test_concurrent_sync_archives_in_the_worker(build):
+    p = openai_sync(lambda i, req: chat_body())
+    s = R.run(_cfg(build, mode="sync", concurrency=4), p)
+    n = _n_origins(build)
+    run_dir = _run_dir(build, GPT)
+    recs, raws = _resp(run_dir), _raw(run_dir)
+    assert s["answered"] == n == len(recs) == len(raws)
+    assert {r["raw_id"] for r in recs} == {r["raw_id"] for r in raws}
+    assert all(r["custom_id"] == {x["raw_id"]: x for x in raws}[r["raw_id"]]["custom_id"]
+               for r in recs)
+
+
+def test_archive_write_failure_stops_the_run(build, monkeypatch):
+    p = openai_sync(lambda i, req: chat_body())
+
+    def full_disk(fh):
+        raise OSError(28, "No space left on device")
+    R.run(_cfg(build, mode="sync", limit=1), p)                       # creates the run
+    monkeypatch.setattr(A, "fsync_file", full_disk)
+    with pytest.raises(A.ArchiveError, match="No space left"):
+        R.run(_cfg(build, mode="sync"), p)
+    assert len(p.calls) == 2                                           # stopped at once
+
+
+# ---------------------------------------------------------------------------
+# 4. durability
+# ---------------------------------------------------------------------------
+def test_every_record_is_flushed_and_fsynced(build, monkeypatch):
+    synced, real_fsync, n_os = [], os.fsync, {"n": 0}
+
+    def counting_fsync(fd):
+        n_os["n"] += 1
+        return real_fsync(fd)
+    monkeypatch.setattr(os, "fsync", counting_fsync)
+    real = A.fsync_file
+
+    def spy(fh):
+        # the record must already be in the OS's hands when fsync is called
+        synced.append((Path(fh.name).name, fh.tell()))
+        return real(fh)
+    monkeypatch.setattr(A, "fsync_file", spy)
+
+    R.run(_cfg(build, mode="sync", limit=3), openai_sync(lambda i, req: chat_body()))
+    names = [name for name, _pos in synced]
+    assert names.count(R.RESPONSES) == 3 and names.count(R.RAW_RESPONSES) == 3
+    assert names.count(R.RUN_META + ".tmp") == 1
+    assert names.index(R.RAW_RESPONSES) < names.index(R.RESPONSES)     # raw first
+    assert all(pos > 0 for _name, pos in synced) and n_os["n"] == len(synced)
+
+    synced.clear()
+    wire = AnthropicBatchWire()
+    R.run(_cfg(build, mode="batch"), wire.provider)
+    n = _n_origins(build)
+    names = [name for name, _pos in synced]
+    assert names.count("batch_output__msgbatch_1.jsonl.part") == 1
+    assert names.count(R.RESPONSES) == n and names.count(R.RAW_RESPONSES) == n
+    assert names.count(R.BATCH_SIDECAR + ".tmp") >= 3                  # marker, id, output, collected
+    assert names.index("batch_output__msgbatch_1.jsonl.part") < names.index(R.RAW_RESPONSES)
+
+
+def test_append_after_a_torn_last_line_starts_a_new_line(tmp_path):
+    f = tmp_path / "responses.jsonl"
+    f.write_bytes(b'{"custom_id": "a", "completion": "x"}\n{"custom_id": "b", "compl\xc3')
+    A.JsonlAppender(f).append({"custom_id": "c", "completion": "y z"})
+    out = A.JsonlAppender(f)
+    out.append({"custom_id": "d", "completion": "\ud83d"})            # a lone surrogate
+    out.append({"custom_id": "e", "completion": "w"})
+    recs = R.read_archive(f)
+    assert [r["custom_id"] for r in recs] == ["a", "c", "d", "e"]     # only the torn line is lost
+    assert recs[1]["completion"] == "y z" and recs[2]["completion"] == "\ud83d"
+    assert f.read_bytes().count(b"\n") == 5
+
+
+# ---------------------------------------------------------------------------
+# 5. nothing is ever deleted
+# ---------------------------------------------------------------------------
+def test_overwrite_renames_every_file_and_deletes_nothing(build):
+    wire = AnthropicBatchWire()
+    R.run(_cfg(build, mode="batch"), wire.provider)
+    run_dir = _run_dir(build, CLAUDE)
+    (run_dir / "batch_output__old.jsonl.part").write_bytes(b"partial")
+    before = {f.name: f.read_bytes() for f in run_dir.iterdir() if f.is_file()}
+    assert {R.RESPONSES, R.RAW_RESPONSES, R.BATCH_SIDECAR, R.RUN_META,
+            "batch_output__msgbatch_1.jsonl"} <= set(before)
+
+    wire2 = AnthropicBatchWire()
+    wire2.provider = PV.AnthropicProvider(model=CLAUDE, api_key="sk-test-key-0001", poll_secs=0,
+                                          effort="low", http_client=_client(wire2.handle))
+    R.run(_cfg(build, mode="batch", overwrite=True), wire2.provider)
+    after = {f.name: f.read_bytes() for f in run_dir.iterdir() if f.is_file()}
+    for name, content in before.items():
+        baks = [k for k in after if k.startswith(name + ".") and k.endswith(".bak")]
+        assert len(baks) == 1 and after[baks[0]] == content, name      # renamed, intact
+    assert len(_resp(run_dir)) == _n_origins(build)                    # and a fresh run beside them
+
+
+def test_move_aside_never_clobbers(tmp_path):
+    for i in range(3):
+        f = tmp_path / "responses.jsonl"
+        f.write_text(str(i))
+        A.move_aside(f, "20261211-000000")
+    assert sorted(p.read_text() for p in tmp_path.iterdir()) == ["0", "1", "2"]
+
+
+def test_sidecar_and_meta_are_replaced_atomically(tmp_path, monkeypatch):
+    f = tmp_path / "batch.json"
+    f.write_text('{"batches": [{"batch_id": "paid"}]}')
+
+    def crash(fh):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(A, "fsync_file", crash)
+    with pytest.raises(KeyboardInterrupt):
+        R._save_sidecar(tmp_path, {"batches": []})
+    assert json.loads(f.read_text()) == {"batches": [{"batch_id": "paid"}]}   # old content intact
+
+
+# ---------------------------------------------------------------------------
+# 6. no secrets on disk or in the output
+# ---------------------------------------------------------------------------
+SECRETS = {"key": "sk-SECRET-KEY-123456", "gateway": "pk-GATEWAY-SECRET-987",
+           "bearer": "tok-BEARER-SECRET-42", "url": "pw-URL-SECRET-0001"}
+
+
+def _echo(n, req):
+    """A provider that echoes every credential it was sent."""
+    leaked = " ".join(SECRETS.values()) + f" {req.headers.get('authorization')}"
+    if n == 1:
+        return httpx.Response(401, json={"error": {"message": f"bad credentials: {leaked}"}})
+    return chat_body(text=ANSWER + f"\nleak: {leaked} \"quoted\\{SECRETS['key']}\"")
+
+
+def test_no_secret_reaches_disk_or_the_output(build, capsys):
+    headers = [f"x-portkey-api-key: {SECRETS['gateway']}",
+               f"Authorization: Bearer {SECRETS['bearer']}", "x-trace-label: visible-label-value"]
+    base = f"https://user:{SECRETS['url']}@gw.example/v1"
+    p = openai_sync(_echo, api_key=SECRETS["key"], extra_headers=headers, base_url=base)
+    assert p.calls == [] and set(SECRETS.values()) <= set(p.secrets())
+    R.run(_cfg(build, dry_run=True), p)
+    R.run(_cfg(build, mode="sync", limit=3), p)
+    sent = p.calls[0].headers
+    assert sent["x-portkey-api-key"] == SECRETS["gateway"]              # sent, never stored
+
+    def line(cid):
+        return _msg_line(cid, text=f"{ANSWER}\nleak {SECRETS['key']}")
+    wire = AnthropicBatchWire(make_line=line, api_key=SECRETS["key"])
+    R.run(_cfg(build, mode="batch"), wire.provider)
+
+    out = capsys.readouterr()
+    files = [f for f in (build[4] / "runs").rglob("*") if f.is_file()]
+    names = {f.name for f in files}
+    assert {R.RESPONSES, R.RAW_RESPONSES, R.RUN_META, R.BATCH_SIDECAR, R.DRY_RUN_REQUEST,
+            "batch_output__msgbatch_1.jsonl"} <= names
+    for secret in SECRETS.values():
+        assert secret not in out.out and secret not in out.err
+        for f in files:
+            assert secret.encode() not in f.read_bytes(), (f.name, secret)
+    gpt_dir = _run_dir(build, GPT)
+    meta = json.loads((gpt_dir / R.RUN_META).read_text())
+    assert meta["extra_header_names"] == ["Authorization", "x-portkey-api-key", "x-trace-label"]
+    assert meta["base_url"] == f"https://{PV.REDACTED}@gw.example/v1"
+    assert "visible-label-value" not in json.dumps(meta)                # names only, any header
+    # the scrubbed archives are still valid JSONL, with the leak redacted in place
+    recs, raws = _resp(gpt_dir), _raw(gpt_dir)
+    assert len(recs) == 3 and len(raws) == 3
+    assert PV.REDACTED in recs[0]["error"] and PV.REDACTED in recs[1]["completion"]
+    assert PV.REDACTED in raws[0]["raw"]["error"]["message"]
+    assert PV.REDACTED in (_run_dir(build, CLAUDE) / "batch_output__msgbatch_1.jsonl").read_text()
+    assert recs[1]["completion"].startswith(ANSWER)                     # everything else intact
+
+
+def test_credential_header_names_and_url_redaction():
+    for name in ("authorization", "Proxy-Authorization", "x-api-key", "X-Portkey-Api-Key",
+                 "x-portkey-virtual-key", "x-goog-api-key", "api-token", "x-client-secret",
+                 "cookie"):
+        assert PV.looks_like_credential(name), name
+    for name in ("x-portkey-provider", "x-trace-label", "anthropic-version", "content-type"):
+        assert not PV.looks_like_credential(name), name
+    assert PV.redact_url("https://u:pw@h.example/v1?api_key=abc&x=1") == \
+        f"https://{PV.REDACTED}@h.example/v1?api_key={PV.REDACTED}&x={PV.REDACTED}"
+    assert PV.redact_url("https://api.openai.com/v1") == "https://api.openai.com/v1"
+    p = PV.OpenAIProvider(model=GPT, api_key="sk-abcdefgh", extra_headers={
+        "x-portkey-api-key": "short", "x-trace": "not-a-credential-value"})
+    assert p.secrets() == ["sk-abcdefgh"]            # short values / other headers: not scrubbed
+    assert p.scrub('{"a": "sk-abcdefgh short not-a-credential-value"}') == \
+        '{"a": "[REDACTED] short not-a-credential-value"}'
+    d = PV.AnthropicProvider(model=CLAUDE, api_key="sk-abcdefgh",
+                             extra_headers={"x-portkey-api-key": "pk-12345678"}).describe()
+    assert "sk-abcdefgh" not in json.dumps(d) and "pk-12345678" not in json.dumps(d)
+    assert d["extra_header_names"] == ["x-portkey-api-key"]
+
+
+# ---------------------------------------------------------------------------
+# Anthropic sync: the stream and the SDK message are archived before parsing
+# ---------------------------------------------------------------------------
+def _sse(events):
+    return "".join(f"event: {e['type']}\r\ndata: {json.dumps(e, ensure_ascii=False)}\r\n\r\n"
+                   for e in events)
+
+
+def _events(text_delta=None):
+    text_delta = text_delta or {"type": "text_delta", "text": "Q1: a=1 Q2: a=2"}
+    return [
+        {"type": "message_start", "message": {"id": "m", "role": "assistant", "content": [],
+                                              "usage": {"input_tokens": 7, "output_tokens": 1}}},
+        {"type": "ping"},
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}},
+        {"type": "content_block_delta", "index": 0, "delta": text_delta},
+        {"type": "content_block_stop", "index": 0},
+        {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 9}},
+        {"type": "message_stop"},
+    ]
+
+
+def _gateway(body: str, sink):
+    def handler(req):
+        return httpx.Response(200, content=body.encode("utf-8"),
+                              headers={"content-type": "text/event-stream"})
+    p = PV.AnthropicProvider(model=CLAUDE, base_url="https://gw.example",
+                             extra_headers={"x-portkey-api-key": "pk-gateway-0001"},
+                             http_client=_client(handler))
+    p._sleep = lambda s: None
+    p.raw_sink = sink
+    return p
+
+
+def test_gateway_stream_archives_the_message_and_its_events(tmp_path):
+    raw_archive = A.RawArchive(tmp_path / R.RAW_RESPONSES, {"provider": "anthropic", "model": CLAUDE})
+    body = _sse(_events())
+    p = _gateway(body, raw_archive.write)
+    c = p.complete("SYS", "USER", "cid1")
+    assert c.text == "Q1: a=1 Q2: a=2" and not c.unparsed          # U+2028 did not cut the line
+    (rec,) = _raw(tmp_path)
+    assert rec["raw_id"] == c.raw_id and rec["via"] == "http-sse" and rec["http_status"] == 200
+    assert rec["raw"]["content"] == [{"type": "text", "text": "Q1: a=1 Q2: a=2"}]
+    assert rec["raw"]["usage"]["output_tokens"] == 9
+    lines = A.unpack_lines(rec["sse_gzip_b64"])
+    assert "\n".join(lines) + "\n" == body.replace("\r\n", "\n")        # every event, verbatim
+    assert rec["sse_n_lines"] == len(lines)
+    # re-extraction reads the archived stream, not just the accumulated message
+    rec["raw"] = None
+    again = R.extract_raw(PV.AnthropicProvider(model=CLAUDE, api_key="k"), rec)
+    assert again.text == c.text and again.raw_id == c.raw_id
+
+
+def test_stream_content_the_accumulator_does_not_know_is_unparsed_not_empty(tmp_path):
+    seen = []
+    p = _gateway(_sse(_events({"type": "output_text_delta_v2", "value": "Q1: a=1"})),
+                 lambda cid, raw, **kw: seen.append((cid, raw, kw)) or "rid-1")
+    c = p.complete("SYS", "USER", "cid1")
+    assert c.unparsed and c.text is None and c.raw_id == "rid-1" and "'text'" in c.error
+    assert seen[0][1]["content"][0]["_unhandled_deltas"] == [
+        {"type": "output_text_delta_v2", "value": "Q1: a=1"}]
+    # a stream that does not parse at all: kept, flagged, not raised
+    seen.clear()
+    c = _gateway("data: {not json\n\n", lambda cid, raw, **kw: seen.append(kw) or "rid-2").complete(
+        "S", "U", "cid2")
+    assert c.unparsed and c.raw_id == "rid-2" and "event stream" in c.error
+    assert seen[0]["sse"] == ["data: {not json", ""] and seen[0]["outcome"] == "final"
+    # an `error` event is a failed call (retried by the next run), archived as such
+    seen.clear()
+    err = _sse([{"type": "error", "error": {"type": "overloaded_error", "message": "overloaded"}}])
+    with pytest.raises(PV.ProviderError, match="overloaded") as ei:
+        _gateway(err, lambda cid, raw, **kw: seen.append(kw) or "rid-3").complete("S", "U", "c")
+    assert ei.value.raw_id == "rid-3" and seen[0]["outcome"] == "failed"
+
+
+class _Stream:
+    def __init__(self, msg=None, exc=None):
+        self.msg, self.exc = msg, exc
+        self.current_message_snapshot = {"content": [{"type": "text", "text": "Q1: par"}]}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def get_final_message(self):
+        if self.exc:
+            raise self.exc
+        return self.msg
+
+
+class _SDK:
+    def __init__(self, **kw):
+        outer = self
+
+        class _Messages:
+            def stream(self, **params):
+                return _Stream(**kw)
+        self.messages = _Messages()
+        del outer
+
+
+def test_sdk_message_is_archived_before_parsing_and_errors_keep_their_body(monkeypatch):
+    msg = {"id": "msg_1", "content": [{"type": "text", "text": "Q1: a=1"},
+                                      {"type": "brand_new_block", "payload": [1, 2]}],
+           "stop_reason": "end_turn", "usage": {"input_tokens": 3, "output_tokens": 4}}
+    seen = []
+    p = PV.AnthropicProvider(model=CLAUDE, api_key="k", sdk_client=_SDK(msg=msg))
+    p.raw_sink = lambda cid, raw, **kw: seen.append((cid, raw, kw)) or "rid"
+    monkeypatch.setattr(PV.AnthropicProvider, "parse_message", classmethod(
+        lambda cls, cid, m: (_ for _ in ()).throw(ValueError("boom"))))
+    c = p.complete("S", "U", "cid")
+    assert seen == [("cid", msg, {"http_status": 200, "via": "sdk"})]   # verbatim, before the parse
+    assert c.unparsed and c.raw_id == "rid" and "ValueError: boom" in c.error
+
+    class APIStatusError(Exception):
+        status_code = 529
+        body = {"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}
+    seen.clear()
+    p = PV.AnthropicProvider(model=CLAUDE, api_key="k", sdk_client=_SDK(exc=APIStatusError("busy")))
+    p.raw_sink = lambda cid, raw, **kw: seen.append((cid, raw, kw)) or "rid-e"
+    with pytest.raises(APIStatusError) as ei:
+        p.complete("S", "U", "cid")
+    cid, raw, kw = seen[0]
+    assert raw == APIStatusError.body and kw["http_status"] == 529 and kw["outcome"] == "failed"
+    assert kw["partial_message"] == {"content": [{"type": "text", "text": "Q1: par"}]}
+    assert ei.value.raw_id == "rid-e"
+
+
+# ---------------------------------------------------------------------------
+# what counts as empty, a refusal, or unparsed
+# ---------------------------------------------------------------------------
+def test_anthropic_empty_versus_unparsed():
+    P = PV.AnthropicProvider
+    u = {"usage": {"input_tokens": 1, "output_tokens": 1}}
+    empty = [{"content": [], "stop_reason": "end_turn", **u},
+             {"content": [{"type": "thinking", "thinking": "hm"}], "stop_reason": "max_tokens", **u},
+             {"content": [{"type": "redacted_thinking", "data": "z"}, {"type": "text", "text": ""}]},
+             {"type": "error", "error": {"type": "overloaded_error", "message": "busy"}}]
+    for m in empty:
+        c = P.parse_message("a", m)
+        assert c.text is None and not c.unparsed and c.error, m
+    assert P.parse_message("a", empty[3]).error == "error: busy"
+    for nothing in ({}, "", None):                      # an empty 200 body: retried
+        c = P(model=CLAUDE, api_key="k").extract("a", nothing, http_status=200)
+        assert not c.unparsed and c.error == "empty response body"
+    unparsed = [{"id": "msg_1"}, {"content": "Q1: a=1"},
+                {"choices": [{"message": {"content": "Q1: a=1"}}]},
+                {"content": [{"type": "tool_use", "name": "x", "input": {}}], **u},
+                {"content": [{"type": "output_text", "text": "Q1: a=1"}], **u},
+                {"content": ["Q1: a=1"]}, {"content": [{"type": "text", "text": {"v": "Q1"}}]}]
+    for m in unparsed:
+        c = P(model=CLAUDE, api_key="k").extract("a", m)
+        assert c.unparsed and c.text is None and c.error.startswith(PV.UNPARSED), m
+    c = P(model=CLAUDE, api_key="k").extract("a", ["not", "an", "object"])
+    assert c.unparsed and "parser raised TypeError" in c.error
+    # text plus a block we do not read: the text is the answer
+    c = P.parse_message("a", {"content": [{"type": "text", "text": "Q1: a=1"},
+                                          {"type": "mystery", "x": 1}]})
+    assert c.text == "Q1: a=1" and not c.unparsed
+    # batch lines: known failures are retried, an unknown result type is not
+    for rtype in P.BATCH_FAILURES:
+        c = P.parse_batch_line({"custom_id": "a", "result": {"type": rtype}})
+        assert not c.unparsed and c.error == rtype
+    for line in ({"custom_id": "a"}, {"custom_id": "a", "result": {"type": "weird"}},
+                 {"custom_id": "a", "result": {"type": "succeeded"}},
+                 {"custom_id": "a", "response": {"body": {"content": []}}}):
+        assert P.parse_batch_line(line).unparsed, line
+
+
+def test_openai_empty_refusal_and_unparsed():
+    chat = PV.OpenAIProvider(model=GPT, api_key="k")
+    resp = PV.OpenAIProvider(model=GPT, api_key="k", api_mode="responses")
+
+    def msg(**m):
+        return {"choices": [{"message": {"role": "assistant", **m}, "finish_reason": "stop"}]}
+
+    # content as a list of typed parts
+    c = chat.parse_body("a", msg(content=[{"type": "text", "text": "Q1: "},
+                                          {"type": "output_text", "text": "a=1"}]))
+    assert c.text == "Q1: a=1" and not c.unparsed
+    # refusals are answers (never re-sent), in either wire shape
+    for body in (msg(content=None, refusal="I can't help with that"),
+                 msg(content=[{"type": "refusal", "refusal": "no"}])):
+        c = chat.parse_body("a", body)
+        assert c.stop_reason == "refusal" and c.error == "refusal" and not c.unparsed
+        assert R.answered({"completion": c.text, "stop_reason": c.stop_reason})
+    c = resp.parse_body("a", {"status": "completed", "output": [{"type": "message", "content": [
+        {"type": "refusal", "refusal": "no"}]}]})
+    assert c.stop_reason == "refusal" and not c.unparsed
+    # recognizably empty: retried
+    for body in (msg(content=None), msg(content=""), msg(content=[]), {"choices": []},
+                 msg(content=None, reasoning_content="thought a lot", tool_calls=[], audio=None)):
+        c = chat.parse_body("a", body)
+        assert c.text is None and not c.unparsed and c.error == PV.NO_TEXT, body
+    assert chat.parse_body("a", {"error": {"message": "nope"}}).error == "error: nope"
+    c = resp.parse_body("a", {"status": "failed", "error": {"message": "server"}, "output": []})
+    assert c.error == "error: server" and not c.unparsed
+    # output the parser does not read: unparsed
+    for body in (msg(content=None, tool_calls=[{"id": "t"}]), msg(content={"text": "Q1"}),
+                 msg(content=[{"type": "image", "url": "x"}]), msg(content=None, audio={"d": "x"}),
+                 {"choices": [{"finish_reason": "stop"}]}, {"data": {"choices": []}}, {"id": "x"}):
+        c = chat.extract("a", body)
+        assert c.unparsed and c.error.startswith(PV.UNPARSED), body
+    for body in ({"status": "completed", "output": [{"type": "function_call", "name": "f"}]},
+                 {"status": "completed", "output": [{"type": "message", "content": [
+                     {"type": "output_audio", "data": "x"}]}]},
+                 {"status": "completed", "output": "Q1: a=1"}, {"status": "completed"}):
+        c = resp.extract("a", body)
+        assert c.unparsed and c.error.startswith(PV.UNPARSED), body
+    # the wire shape is read off the body, not assumed from api_mode
+    c = chat.parse_body("a", {"status": "completed", "output": [{"type": "message", "content": [
+        {"type": "output_text", "text": "Q1: a=2"}]}], "usage": {"input_tokens": 5, "output_tokens": 6}})
+    assert c.text == "Q1: a=2" and c.usage["output_tokens"] == 6
+    assert resp.parse_body("a", msg(content="Q1: a=3")).text == "Q1: a=3"
+    # batch lines
+    assert chat.parse_batch_line({"custom_id": "a", "response": {"body": msg(content="x")}}).unparsed
+    assert chat.parse_batch_line({"custom_id": "a", "response": {"status_code": 200}}).unparsed
+    c = chat.parse_batch_line({"custom_id": "a", "error": {"message": "expired"}})
+    assert c.error == "error: expired" and not c.unparsed
+    assert chat.extract("a", "", http_status=200).error == "empty response body"
+
+
+# ---------------------------------------------------------------------------
+# archives written before this change still resume, score and cost
+# ---------------------------------------------------------------------------
+OLD_KEYS = ("raw_id", "http_status", "unparsed")
+
+
+def test_run_dir_from_before_the_raw_archive_still_resumes_and_scores(build, capsys):
+    from proforma20q.cli import main
+    pdir, _tup, _s, sp, _tmp = build
+    n = _n_origins(build)
+    R.run(_cfg(build, mode="sync", limit=n - 2), openai_sync(lambda i, req: chat_body()))
+    run_dir = _run_dir(build, GPT)
+    # rewrite the directory as the previous version left it: no raw archive,
+    # records without the new fields, CRLF line ends, a torn last line
+    old = [{k: v for k, v in r.items() if k not in OLD_KEYS} for r in _resp(run_dir)]
+    (run_dir / R.RAW_RESPONSES).unlink()
+    (run_dir / R.RESPONSES).write_bytes(
+        "".join(json.dumps(r, ensure_ascii=False) + "\r\n" for r in old).encode("utf-8")
+        + b'{"custom_id": "torn')
+    assert main(["llm", "reparse", "--run-dir", str(run_dir)]) == 0     # nothing to do
+    assert "nothing to re-extract" in capsys.readouterr().out
+
+    p = openai_sync(lambda i, req: chat_body())
+    s = R.run(_cfg(build, mode="sync"), p)
+    assert s["already_done"] == n - 2 and len(p.calls) == 2 and s["answered"] == n
+    recs = _resp(run_dir)
+    assert len(recs) == n and [("raw_id" in r) for r in recs] == [False] * (n - 2) + [True] * 2
+    _df, rep = build_forecast(run_dir, pdir, TAG, sp)
+    assert rep["n_origins_scored"] == n and rep["origins_dropped"] == {}
+    assert summarize_cost(recs, GPT)["billed_calls"] == n
+    assert R.reparse(run_dir)["unparsed_before"] == 0
