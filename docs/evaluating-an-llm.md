@@ -275,7 +275,7 @@ seed, but from different builds, and the draw came out as different firms: one
 firm of 133 and 10 origins are in both. Scores on the two samples are therefore
 not like-for-like. Forma, scored on both, gives a sense of how much the sample
 matters: its R² is 32.1% on the paper's sample and 32.4% on the camera-ready
-one. The leaderboard marks which sample each entry used: an LLM-track row whose
+one, and its MAE is 0.3455 and 0.3508. The leaderboard marks which sample each entry used: an LLM-track row whose
 sample is not the track's default carries a dagger and a note naming its
 sample.
 
