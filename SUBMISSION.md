@@ -310,8 +310,8 @@ in forma-release, with the prompts also in [`docs/prompts/`](docs/prompts/).
 New LLM entries are produced with this package's own `proforma20q llm`
 harness on the [camera-ready build](docs/reproducing.md#camera-ready-and-paper-submission-builds)'s LLM sample, and are listed in the LLM
 track. That sample is not the one the paper's three LLM entries were elicited
-on, so the two are close but not strictly like-for-like, and the leaderboard
-marks which sample each entry used; see
+on (the two share almost no firms), so scores on the two are not like-for-like,
+and the leaderboard marks which sample each entry used; see
 [Entering the LLM track](docs/evaluating-an-llm.md#entering-the-llm-track).
 
 **What the leaderboard accepts.** Point forecasts in the regularized space, in

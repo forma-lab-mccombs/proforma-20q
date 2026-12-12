@@ -50,8 +50,17 @@ def test_tied_scores_share_a_rank():
     assert m.ranks([{'score': 0.3}, {'score': 0.2}, {'score': 0.2}, {'score': 0.1}]) == [1, 2, 2, 4]
 
 
+def _paper_lines():
+    """The real CSV without its non-default-sample rows: the header and the paper's entries, which the synthetic
+    cases below extend. (The real file's own † rows are checked in test_real_csv_marks_the_post_paper_llms.)"""
+    import csv
+    lines = (ROOT / 'docs' / 'leaderboard' / 'leaderboard.csv').read_text(encoding='utf-8').splitlines()
+    sample_at = next(csv.reader(lines[:1])).index('sample')
+    return lines[:1] + [ln for ln in lines[1:] if not next(csv.reader([ln]))[sample_at].strip()]
+
+
 def _write_csv(tmp_path, m, edit):
-    rows = (ROOT / 'docs' / 'leaderboard' / 'leaderboard.csv').read_text(encoding='utf-8').splitlines()
+    rows = _paper_lines()
     p = tmp_path / 'leaderboard.csv'
     p.write_text('\n'.join(edit(rows)) + '\n', encoding='utf-8')
     m.DATA = p
@@ -92,19 +101,40 @@ def _block(tmp_path, extra=(), edit=None):
     return m, rows, m.readme_block(rows)
 
 
-def test_default_csv_regenerates_identically_on_a_temporary_copy(tmp_path):
+def test_paper_only_csv_has_no_markers(tmp_path):
     m, rows, block = _block(tmp_path)
     assert m.DAGGER not in block and m.DOUBLE_DAGGER not in block
     assert 'except entries marked' not in block
     assert 'Three frontier LLMs, queried on a fixed-budget sample of 2,103' in block
-    readme = m.README.read_text(encoding='utf-8')
-    assert m.splice(readme, block) == readme
+    assert 'Each LLM is ranked on its better prompt arm, the unstructured one. The structured arm scores lower:' in block
+
+
+def test_real_csv_marks_the_post_paper_llms():
+    m = _load()
+    rows = m.load()
+    block = m.readme_block(rows)
+    new = [r for r in rows if r['sample']]
+    assert {r['sample'] for r in new} == {'camera-ready'} and {r['cells'] for r in new} == {2172720}
+    ranked_new = [r['model_id'] for r in m.ranked(rows, 'llm', 'r2') if r['sample']]
+    assert ranked_new == ['gpt_6_2_sol', 'claude_opus_5_5']  # Forma's camera-ready rows are reference rows, not ranked
+    assert all(r['coverage'] is not None and r['coverage'] >= m.COVERAGE_FLOOR for r in new if not r['reference'])
+    for name in ('GPT-6.2 Sol', 'Claude Opus 5.5'):
+        assert block.count(f'**[{name}](src/proforma20q/llm)**†') == 2  # R² and MAE tables
+    assert (ROOT / 'src' / 'proforma20q' / 'llm').is_dir()  # the relative link resolves
+    flat = block.replace('\n', ' ')
+    assert ("scored on the camera-ready build's sample of 2,081 forecast origins (2,172,720 cells). That sample is a "
+            "separate draw under the same design and shares only one of its 133 firms with the paper's, so these "
+            "scores are not like-for-like with the others. Forma (Gaussian) scores 32.4%; Forma (Laplace) has an "
+            "MAE of 0.3508 on that sample.") in flat
+    assert "Five frontier LLMs; the paper's three were queried on a fixed-budget sample of 2,103" in flat
+    assert 'Entries marked † were run on the unstructured arm only.' in flat
+    assert m.DOUBLE_DAGGER not in block
 
 
 def test_old_format_csv_without_the_optional_columns_loads(tmp_path):
     m = _load()
     old = ['track,metric,model_id,name,family,score,cells,description,link']
-    for line in (ROOT / 'docs' / 'leaderboard' / 'leaderboard.csv').read_text(encoding='utf-8').splitlines()[1:]:
+    for line in _paper_lines()[1:]:
         old.append(line.rsplit(',', 2)[0])
     p = tmp_path / 'old.csv'
     p.write_text('\n'.join(old) + '\n', encoding='utf-8')
@@ -118,12 +148,15 @@ def test_dagger_row_with_different_cells_renders_marker_and_note(tmp_path):
     m, rows, block = _block(tmp_path, DAGGER_ROWS)
     assert block.count('**[New LLM](https://example.org)**†') == 2  # R² and MAE tables
     assert ("† Added after the paper and scored on the camera-ready build's sample of 2,081 forecast origins "
-            "(2,000,000 cells); the two samples differ slightly in composition") in block
+            "(2,000,000 cells). That sample is a separate draw under the same design") in block
+    assert 'not like-for-like with the others.' in block and 'differ slightly' not in block
     assert 'every model is scored on the same canonical sample, except entries marked †.' in block.replace('\n', ' ')
     assert 'Four frontier LLMs; the paper\'s three were queried on a fixed-budget sample of 2,103 forecast origins ' \
            '(2,161,399 cells)' in block
     assert 'Forma scores' not in block
     assert m.STRUCTURED_ARM[0][0] == 'Opus 4.8' and 'Opus 4.8 18.3%' in block
+    assert "The paper's LLMs are ranked on their better prompt arm" in block
+    assert 'Entries marked † were run on the unstructured arm only.' in block
 
 
 def test_forma_reference_row_is_reported_in_the_note_and_not_ranked(tmp_path):

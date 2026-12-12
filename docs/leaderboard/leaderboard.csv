@@ -18,3 +18,9 @@ llm,r2,gpt_5_5,GPT-5.5,Frontier LLM,0.1843,2161399,"prompted, unstructured arm",
 llm,mae,gpt_5_5,GPT-5.5,Frontier LLM,0.3627,2161399,"prompted, unstructured arm",https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm,,
 llm,r2,claude_sonnet_5,Claude Sonnet 5,Frontier LLM,0.1654,2161399,"prompted, unstructured arm",https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm,,
 llm,mae,claude_sonnet_5,Claude Sonnet 5,Frontier LLM,0.3683,2161399,"prompted, unstructured arm",https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm,,
+llm,r2,gpt_6_2_sol,GPT-6.2 Sol,Frontier LLM,0.2286,2172720,"prompted, unstructured arm",src/proforma20q/llm,camera-ready,0.999989
+llm,mae,gpt_6_2_sol,GPT-6.2 Sol,Frontier LLM,0.3548,2172720,"prompted, unstructured arm",src/proforma20q/llm,camera-ready,0.999989
+llm,r2,claude_opus_5_5,Claude Opus 5.5,Frontier LLM,0.2189,2172720,"prompted, unstructured arm",src/proforma20q/llm,camera-ready,0.999999
+llm,mae,claude_opus_5_5,Claude Opus 5.5,Frontier LLM,0.3563,2172720,"prompted, unstructured arm",src/proforma20q/llm,camera-ready,0.999999
+llm,r2,forma_fgrid,Forma (Gaussian),Forma,0.3237,2172720,5-seed Gaussian mixture,https://github.com/forma-lab-mccombs/forma-release,camera-ready,
+llm,mae,forma_lap05_fgrid,Forma (Laplace),Forma,0.3508,2172720,5-seed Laplace mixture,https://github.com/forma-lab-mccombs/forma-release,camera-ready,

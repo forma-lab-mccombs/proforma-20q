@@ -255,8 +255,11 @@ about answered calls that recorded no usage, whose cost is not in the total.
 **New entries** are produced with `proforma20q llm` on the
 [camera-ready build's](reproducing.md#camera-ready-and-paper-submission-builds)
 LLM sample (fingerprint `6959e3be8c6674fa`, 2,081 origins) and are listed in
-the [LLM track](../README.md#llm-track). A fresh WRDS pull can draw a slightly
-different sample. If `llm sample --expect-fingerprint 6959e3be8c6674fa` prints
+the [LLM track](../README.md#llm-track). The current entries and Forma are
+scored on the 2,172,720 cells that all of them cover. A fresh WRDS pull can draw
+a different sample: the firms are drawn at random from the eligible ones, so a
+small change in which firms are eligible can change most of the firms drawn. If
+`llm sample --expect-fingerprint 6959e3be8c6674fa` prints
 MISMATCH, the run would not be on the leaderboard's sample and cannot enter the
 track as is: open an issue before spending API credit. Submit as described in
 [SUBMISSION.md](../SUBMISSION.md#adding-a-model-to-the-leaderboard): give the
@@ -268,10 +271,13 @@ columns).
 [paper-submission build's](reproducing.md#camera-ready-and-paper-submission-builds)
 LLM sample (fingerprint `5715abbe3f9f5c3f`, 2,103 origins) and then re-scored
 on the camera-ready build. The two samples are drawn by the same design and
-differ only slightly in composition, so scores on them are close but not
-strictly like-for-like. The leaderboard marks which sample each entry used: an
-LLM-track row whose sample is not the track's default carries a dagger and a
-note naming its sample.
+seed, but from different builds, and the draw came out as different firms: one
+firm of 133 and 10 origins are in both. Scores on the two samples are therefore
+not like-for-like. Forma, scored on both, gives a sense of how much the sample
+matters: its R² is 32.1% on the paper's sample and 32.4% on the camera-ready
+one. The leaderboard marks which sample each entry used: an LLM-track row whose
+sample is not the track's default carries a dagger and a note naming its
+sample.
 
 Within one sample, scores from `llm score` are directly comparable with each
 other and with Forma and the baselines, which are scored on the same cells.
