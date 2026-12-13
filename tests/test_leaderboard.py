@@ -105,7 +105,7 @@ def test_default_rows_alone_have_no_markers(tmp_path):
     m, rows, block = _block(tmp_path)
     assert m.DAGGER not in block and m.DOUBLE_DAGGER not in block
     assert 'except entries marked' not in block
-    assert 'Two frontier LLMs, queried on a fixed-budget sample of 2,081 forecast origins (2,172,720 cells)' in block
+    assert "Two frontier LLMs, queried on the camera-ready build's fixed-budget sample of 2,081 forecast origins (2,172,720 cells)" in block
     assert "The Full track matches a column of the paper's Table 1." in block
     assert 'Each LLM was run on the unstructured prompt arm.' in block and 'structured arm scores lower' not in block
 
@@ -133,12 +133,16 @@ def test_real_csv_marks_the_paper_llms():
     assert ranked[0]['score'] == 0.3237
     for name in ('Claude Opus 4.8', 'GPT-5.5', 'Claude Sonnet 5'):
         assert block.count(f'**[{name}](https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm)**†') == 2
-    assert ("† The paper's entries, queried on the paper-submission build's sample of 2,103 forecast origins "
+    assert ("† The paper's entries were queried on the paper-submission build's sample of 2,103 forecast origins "
             "(2,161,399 cells). That sample is an earlier draw under the same design and shares only one of its 133 "
-            "firms with the current one, so these scores are not like-for-like with the others. Forma (Gaussian) "
-            "scores 32.1%; Forma (Laplace) has an MAE of 0.3455 on that sample.") in flat
-    assert ('Five frontier LLMs; the two not marked † were queried on a fixed-budget sample of 2,081 forecast origins '
-            '(2,172,720 cells), with Forma re-scored on the same cells.') in flat
+            "firms with the camera-ready one, so these scores are not like-for-like with the others. On that sample, "
+            "Forma (Gaussian) scores 32.1% and Forma (Laplace) has an MAE of 0.3455.") in flat
+    assert ("Five frontier LLMs; the two not marked † were queried on the camera-ready build's fixed-budget sample of "
+            "2,081 forecast origins (2,172,720 cells), with Forma re-scored on the same cells.") in flat
+    assert "only Forma is shown here, re-scored on each sample." in flat
+    assert [r['model_id'] for r in m.ranked(rows, 'llm', 'mae')] == [
+        'forma_lap05_fgrid', 'gpt_6_2_sol', 'claude_opus_5_5', 'claude_opus_4_8', 'gpt_5_5', 'claude_sonnet_5']
+    assert m.ranked(rows, 'llm', 'mae')[0]['score'] == 0.3508
     assert "The Full track and the LLM-track entries marked † match two columns of the paper's Table 1." in flat
     assert "The paper's LLMs (†) are ranked on their better prompt arm" in flat
     assert 'Opus 4.8 18.3%, GPT-5.5 17.7%, Sonnet 5 14.3%. The other LLMs were run on the unstructured arm only.' in flat
@@ -161,12 +165,12 @@ def test_old_format_csv_without_the_optional_columns_loads(tmp_path):
 def test_dagger_row_with_different_cells_renders_marker_and_note(tmp_path):
     m, rows, block = _block(tmp_path, DAGGER_ROWS)
     assert block.count('**[New LLM](https://example.org)**†') == 2  # R² and MAE tables
-    assert ("† The paper's entries, queried on the paper-submission build's sample of 2,103 forecast origins "
+    assert ("† The paper's entries were queried on the paper-submission build's sample of 2,103 forecast origins "
             "(2,000,000 cells). That sample is an earlier draw under the same design") in block
     assert 'not like-for-like with the others.' in block and 'differ slightly' not in block
     assert 'every model is scored on the same canonical sample, except entries marked †.' in block.replace('\n', ' ')
-    assert 'Three frontier LLMs; the two not marked † were queried on a fixed-budget sample of 2,081 forecast origins ' \
-           '(2,172,720 cells)' in block
+    assert ("Three frontier LLMs; the two not marked † were queried on the camera-ready build's fixed-budget sample "
+            "of 2,081 forecast origins (2,172,720 cells)") in block.replace('\n', ' ')
     assert 'Forma (Gaussian) scores' not in block  # no reference row, so the note quotes no Forma score
     assert m.STRUCTURED_ARM[0][0] == 'Opus 4.8' and 'Opus 4.8 18.3%' in block
     assert "The paper's LLMs (†) are ranked on their better prompt arm" in block
@@ -175,7 +179,7 @@ def test_dagger_row_with_different_cells_renders_marker_and_note(tmp_path):
 
 def test_forma_reference_row_is_reported_in_the_note_and_not_ranked(tmp_path):
     m, rows, block = _block(tmp_path, DAGGER_ROWS + FORMA_REF_ROWS)
-    assert 'Forma (Gaussian) scores 33.3%; Forma (Laplace) has an MAE of 0.3399 on that sample.' in block
+    assert 'On that sample, Forma (Gaussian) scores 33.3% and Forma (Laplace) has an MAE of 0.3399.' in block
     assert [r['model_id'] for r in m.ranked(rows, 'llm', 'r2')].count('forma_fgrid') == 1
     assert next(r for r in m.ranked(rows, 'llm', 'r2') if r['model_id'] == 'forma_fgrid')['score'] == 0.3237
     llm_section = block.split('### LLM track')[1]

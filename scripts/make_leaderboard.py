@@ -71,10 +71,10 @@ STRUCTURED_ARM = (('Opus 4.8', 0.1834), ('GPT-5.5', 0.1774), ('Sonnet 5', 0.1435
 # applied to the paper-submission build. The firm draw is random over the eligible firms, so the two draws came out
 # as different firms (1 of 133 firms and 10 origins are in both).
 PAPER = 'paper'
-SAMPLES = {PAPER: {'origins': 2103, 'lead': "The paper's entries, queried on",
+SAMPLES = {PAPER: {'origins': 2103, 'lead': "The paper's entries were queried on",
                    'text': "the paper-submission build's sample",
                    'differs': "That sample is an earlier draw under the same design and shares only one of its 133 "
-                              "firms with the current one"}}
+                              "firms with the camera-ready one"}}
 GBM_CELLS = 127_191_014  # Chained GBM's 25-target sample, which puts it on neither track
 NUMBER_WORDS = {1: 'One', 2: 'Two', 3: 'Three', 4: 'Four', 5: 'Five', 6: 'Six', 7: 'Seven', 8: 'Eight', 9: 'Nine'}
 
@@ -229,7 +229,7 @@ def sample_notes(rows, track):
         said = [f'{r["name"]} scores {pct(r["score"])}%' if r['metric'] == 'r2'
                 else f'{r["name"]} has an MAE of {fmt(r["score"])}' for r in refs]
         if said:
-            text += ' ' + '; '.join(said) + ' on that sample.'
+            text += ' On that sample, ' + ' and '.join(said) + '.'
         out.append(text)
     return out
 
@@ -308,7 +308,7 @@ MAE is scored on a median forecast, so only models that publish one are ranked h
 
 ### LLM track
 
-{llm_lead} queried on a fixed-budget sample of {LLM_ORIGINS:,} forecast origins ({llm_n:,} cells),
+{llm_lead} queried on the camera-ready build's fixed-budget sample of {LLM_ORIGINS:,} forecast origins ({llm_n:,} cells),
 with Forma re-scored on the same cells. The LLMs' links go to the prompting harness and its prompts. To run a new LLM
 with your own API key, see [Evaluating an LLM](docs/evaluating-an-llm.md).
 

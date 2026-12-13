@@ -69,11 +69,11 @@ MAE is scored on a median forecast, so only models that publish one are ranked h
 
 ### LLM track
 
-Five frontier LLMs; the two not marked † were queried on a fixed-budget sample of 2,081 forecast origins (2,172,720 cells),
+Five frontier LLMs; the two not marked † were queried on the camera-ready build's fixed-budget sample of 2,081 forecast origins (2,172,720 cells),
 with Forma re-scored on the same cells. The LLMs' links go to the prompting harness and its prompts. To run a new LLM
 with your own API key, see [Evaluating an LLM](docs/evaluating-an-llm.md).
 
-† The paper's entries, queried on the paper-submission build's sample of 2,103 forecast origins (2,161,399 cells). That sample is an earlier draw under the same design and shares only one of its 133 firms with the current one, so these scores are not like-for-like with the others. Forma (Gaussian) scores 32.1%; Forma (Laplace) has an MAE of 0.3455 on that sample.
+† The paper's entries were queried on the paper-submission build's sample of 2,103 forecast origins (2,161,399 cells). That sample is an earlier draw under the same design and shares only one of its 133 firms with the camera-ready one, so these scores are not like-for-like with the others. On that sample, Forma (Gaussian) scores 32.1% and Forma (Laplace) has an MAE of 0.3455.
 
 | # | Model | Type | R² ↑ |
 |:-:|---|---|--:|
