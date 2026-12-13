@@ -312,6 +312,9 @@ MAE is scored on a median forecast, so only models that publish one are ranked h
 with Forma re-scored on the same cells. The LLMs' links go to the prompting harness and its prompts. To run a new LLM
 with your own API key, see [Evaluating an LLM](docs/evaluating-an-llm.md).
 
+This is not a memorization-free test: the outcomes are public filings from 2010–2024, which an LLM may have seen in
+training, so its score may include what it remembers ([details](docs/evaluating-an-llm.md)).
+
 {llm_notes}{with_notes(table(rows, 'llm', 'r2'), coverage_notes(rows, 'llm'))}
 
 <details><summary>Absolute error (MAE ↓), LLM sample</summary>

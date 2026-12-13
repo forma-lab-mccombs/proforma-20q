@@ -140,6 +140,10 @@ def test_real_csv_marks_the_paper_llms():
     assert ("Six frontier LLMs; the three not marked † were queried on the camera-ready build's fixed-budget sample of "
             "2,081 forecast origins (2,172,718 cells), with Forma re-scored on the same cells.") in flat
     assert "only Forma is shown here, re-scored on each sample." in flat
+    assert ('This is not a memorization-free test: the outcomes are public filings from 2010–2024, which an LLM may '
+            'have seen in training, so its score may include what it remembers '
+            '([details](docs/evaluating-an-llm.md)).') in flat
+    assert 'not a memorization-free test' in (ROOT / 'docs' / 'evaluating-an-llm.md').read_text(encoding='utf-8')
     assert [r['model_id'] for r in m.ranked(rows, 'llm', 'mae')] == [
         'gpt_6_3_astra', 'forma_lap05_fgrid', 'gpt_6_2_sol', 'claude_opus_5_5', 'claude_opus_4_8', 'gpt_5_5',
         'claude_sonnet_5']

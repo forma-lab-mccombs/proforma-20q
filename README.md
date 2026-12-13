@@ -73,6 +73,9 @@ Six frontier LLMs; the three not marked † were queried on the camera-ready bui
 with Forma re-scored on the same cells. The LLMs' links go to the prompting harness and its prompts. To run a new LLM
 with your own API key, see [Evaluating an LLM](docs/evaluating-an-llm.md).
 
+This is not a memorization-free test: the outcomes are public filings from 2010–2024, which an LLM may have seen in
+training, so its score may include what it remembers ([details](docs/evaluating-an-llm.md)).
+
 † The paper's entries were queried on the paper-submission build's sample of 2,103 forecast origins (2,161,399 cells). That sample is an earlier draw under the same design and shares only one of its 133 firms with the camera-ready one, so these scores are not like-for-like with the others. On that sample, Forma (Gaussian) scores 32.1% and Forma (Laplace) has an MAE of 0.3455.
 
 | # | Model | Type | R² ↑ |
