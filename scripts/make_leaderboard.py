@@ -20,13 +20,14 @@ CSV columns:
 * ``description`` — a few words shown under the name
 * ``link`` — the public repository (or file in it) holding the model and its training code; a path without a
   scheme is relative to this repository
-* ``sample`` — optional (the column may be absent). Empty means the track's default sample, the one the paper
-  reports. A non-empty value is a short label (letters, digits, ``-``, ``_``) that must be a key of ``SAMPLES``
-  below, for an entry scored on a different sample; allowed on the ``llm`` track only. Rows that share a
-  (track, sample) share ``cells``; different samples may differ. Such a row is marked † and a generated note under
-  the track's intro says how its sample differs. If its ``model_id`` also has a default-sample row for the same
-  track and metric, it is a *reference row*: not ranked, but its score is quoted in that note (this is how Forma is
-  re-scored on the other sample).
+* ``sample`` — optional (the column may be absent). Empty means the track's default sample: the paper's Full
+  sample on the ``full`` track, and the camera-ready build's LLM sample on the ``llm`` track (the one new LLM
+  entries are run on). A non-empty value is a short label (letters, digits, ``-``, ``_``) that must be a key of
+  ``SAMPLES`` below, for an entry scored on a different sample; allowed on the ``llm`` track only. The paper's own
+  LLM entries are such rows (``paper``). Rows that share a (track, sample) share ``cells``; different samples may
+  differ. Such a row is marked † and a generated note under the track's intro says how its sample differs. If its
+  ``model_id`` also has a default-sample row for the same track and metric, it is a *reference row*: not ranked,
+  but its score is quoted in that note (this is how Forma is re-scored on the other sample).
 * ``coverage`` — optional (the column may be absent). Empty, or a number in (0, 1]: the share of its sample's
   cells the model predicts. Below ``COVERAGE_FLOOR`` (0.99) the row is marked ‡ and a footnote says so.
 """
@@ -58,17 +59,22 @@ FAMILIES = {
 }
 MEDALS = {1: '🥇', 2: '🥈', 3: '🥉'}
 
-# Facts about the paper's samples and runs that the CSV does not carry. Update them with the paper.
-LLM_ORIGINS = 2103  # forecast origins in the fixed-budget LLM sample
-# The structured prompt arm of each LLM, which the LLM track does not rank (the unstructured arm scores higher).
+# Facts about the samples and the paper's runs that the CSV does not carry.
+LLM_ORIGINS = 2081  # forecast origins in the LLM track's default sample, the camera-ready build's
+# The structured prompt arm of each of the paper's LLMs, which the LLM track does not rank (the unstructured arm
+# scores higher). The LLMs added after the paper were run on the unstructured arm only.
 STRUCTURED_ARM = (('Opus 4.8', 0.1834), ('GPT-5.5', 0.1774), ('Sonnet 5', 0.1435))
-# The non-default samples that rows may name in the ``sample`` column: label -> forecast origins, a short description,
-# and how the sample differs from the track's default one. The cell count comes from the CSV rows themselves.
-# The camera-ready sample is the same design and seed applied to the camera-ready build; the firm draw is random
-# over the eligible firms, so it came out as other firms (1 of 133 firms and 10 origins are also in the paper's).
-SAMPLES = {'camera-ready': {'origins': 2081, 'text': "the camera-ready build's sample",
-                            'differs': "That sample is a separate draw under the same design and shares only one "
-                                       "of its 133 firms with the paper's"}}
+# The non-default samples that rows may name in the ``sample`` column: label -> forecast origins, how the † note
+# introduces the entries, a short description, and how the sample differs from the track's default one. The cell
+# count comes from the CSV rows themselves.
+# ``paper`` is the sample the paper's LLM entries were queried on: the same design and seed as the default sample,
+# applied to the paper-submission build. The firm draw is random over the eligible firms, so the two draws came out
+# as different firms (1 of 133 firms and 10 origins are in both).
+PAPER = 'paper'
+SAMPLES = {PAPER: {'origins': 2103, 'lead': "The paper's entries were queried on",
+                   'text': "the paper-submission build's sample",
+                   'differs': "That sample is an earlier draw under the same design and shares only one of its 133 "
+                              "firms with the camera-ready one"}}
 GBM_CELLS = 127_191_014  # Chained GBM's 25-target sample, which puts it on neither track
 NUMBER_WORDS = {1: 'One', 2: 'Two', 3: 'Three', 4: 'Four', 5: 'Five', 6: 'Six', 7: 'Seven', 8: 'Eight', 9: 'Nine'}
 
@@ -216,14 +222,14 @@ def sample_notes(rows, track):
     for label in labels:
         cells = next(r['cells'] for r in rows if r['track'] == track and r['sample'] == label)
         info = SAMPLES[label]
-        text = (f'{DAGGER} Added after the paper and scored on {info["text"]} of {info["origins"]:,} forecast origins '
+        text = (f'{DAGGER} {info["lead"]} {info["text"]} of {info["origins"]:,} forecast origins '
                 f'({cells:,} cells). {info["differs"]}, so these scores are not like-for-like with the others.')
         refs = sorted((r for r in rows if r['track'] == track and r['sample'] == label and r['reference']),
                       key=lambda r: (r['metric'] != 'r2', r['name']))
         said = [f'{r["name"]} scores {pct(r["score"])}%' if r['metric'] == 'r2'
                 else f'{r["name"]} has an MAE of {fmt(r["score"])}' for r in refs]
         if said:
-            text += ' ' + '; '.join(said) + ' on that sample.'
+            text += ' On that sample, ' + ' and '.join(said) + '.'
         out.append(text)
     return out
 
@@ -259,24 +265,31 @@ def readme_block(rows):
     full_n, llm_n = default_cells(rows, 'full'), default_cells(rows, 'llm')
     llm_rows = ranked(rows, 'llm', 'r2')
     n_llm = sum(r['family'] == 'Frontier LLM' for r in llm_rows)
-    n_paper = sum(r['family'] == 'Frontier LLM' and not r['sample'] for r in llm_rows)
+    n_default = sum(r['family'] == 'Frontier LLM' and not r['sample'] for r in llm_rows)
     marked = bool(sample_notes(rows, 'llm'))
+    paper = any(r['sample'] == PAPER for r in llm_rows)  # the paper's LLM entries are on the track
     excepting = f', except entries marked {DAGGER}' if marked else ''
+    table_1 = (f"The Full track and the LLM-track entries marked {DAGGER} match two columns of the paper's Table 1."
+               if paper else "The Full track matches a column of the paper's Table 1.")
     llm_lead = (f'{NUMBER_WORDS.get(n_llm, str(n_llm))} frontier LLMs'
-                + (f'; the paper\'s {NUMBER_WORDS.get(n_paper, str(n_paper)).lower()} were' if marked else ','))
+                + (f'; the {NUMBER_WORDS.get(n_default, str(n_default)).lower()} not marked {DAGGER} were'
+                   if marked else ','))
     llm_notes = ''.join(n + '\n\n' for n in sample_notes(rows, 'llm'))
     structured = ', '.join(f'{m} {pct(v)}%' for m, v in STRUCTURED_ARM)
-    # Entries marked † have so far been run on the unstructured arm only; reword this if one reports another arm.
-    arms = (f"The paper's LLMs are ranked on their better prompt arm, the unstructured one. Their structured arm "
-            f"scores lower:\n  {structured}. Entries marked {DAGGER} were run on the unstructured arm only."
-            if marked else
-            f"Each LLM is ranked on its better prompt arm, the unstructured one. The structured arm scores lower:\n"
-            f"  {structured}.")
+    # The LLMs added after the paper have so far been run on the unstructured arm only; reword this if one reports
+    # another arm.
+    arms = (f"The paper's LLMs ({DAGGER}) are ranked on their better prompt arm, the unstructured one. Their "
+            f"structured arm scores lower:\n  {structured}. The other LLMs were run on the unstructured arm only."
+            if paper else
+            "Each LLM was run on the unstructured prompt arm.")
+    paper_column = ("The paper's LLM column also re-scores the other models on its LLM sample; only Forma is shown "
+                    "here, re-scored on each sample." if paper else
+                    'Of the other models, only Forma is re-scored on the LLM sample here.')
     return f'''{START}
 <!-- Generated by scripts/make_leaderboard.py from docs/leaderboard/leaderboard.csv. Do not edit by hand. -->
 
 Scores are **change-space R²** of conditional-mean forecasts, in percent; higher is better. Within a track, every
-model is scored on the same canonical sample{excepting}. The two tracks match two columns of the paper's Table 1. Each model
+model is scored on the same canonical sample{excepting}. {table_1} Each model
 name links to the code of the model and its training.
 
 ### Full track
@@ -295,7 +308,7 @@ MAE is scored on a median forecast, so only models that publish one are ranked h
 
 ### LLM track
 
-{llm_lead} queried on a fixed-budget sample of {LLM_ORIGINS:,} forecast origins ({llm_n:,} cells),
+{llm_lead} queried on the camera-ready build's fixed-budget sample of {LLM_ORIGINS:,} forecast origins ({llm_n:,} cells),
 with Forma re-scored on the same cells. The LLMs' links go to the prompting harness and its prompts. To run a new LLM
 with your own API key, see [Evaluating an LLM](docs/evaluating-an-llm.md).
 
@@ -313,7 +326,7 @@ MAE is scored on a median forecast, or on the LLM's answer as given.
 
 - Rank order is not a significance test; the paper reports Diebold-Mariano tests against Forma.
 - {arms}
-- The paper's LLM column also re-scores the other models on the LLM sample; only Forma is repeated here.
+- {paper_column}
 - Chained GBM covers only 25 targets ({GBM_CELLS:,} cells), so it is on neither track.
 - Random Forest was trained without a fixed seed (a cuML issue), so a rerun reproduces the protocol, not
   the published forests bit for bit.

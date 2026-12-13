@@ -308,10 +308,11 @@ public. For the paper's entries that is
 [`scripts/llm`](https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm)
 in forma-release, with the prompts also in [`docs/prompts/`](docs/prompts/).
 New LLM entries are produced with this package's own `proforma20q llm`
-harness on the [camera-ready build](docs/reproducing.md#camera-ready-and-paper-submission-builds)'s LLM sample, and are listed in the LLM
-track. That sample is not the one the paper's three LLM entries were elicited
-on (the two share almost no firms), so scores on the two are not like-for-like,
-and the leaderboard marks which sample each entry used; see
+harness on the [camera-ready build](docs/reproducing.md#camera-ready-and-paper-submission-builds)'s LLM sample, which is the LLM
+track's default sample. That sample is not the one the paper's three LLM
+entries were elicited on (the two share almost no firms), so scores on the two
+are not like-for-like, and the leaderboard marks the paper's three with a
+dagger; see
 [Entering the LLM track](docs/evaluating-an-llm.md#entering-the-llm-track).
 
 **What the leaderboard accepts.** Point forecasts in the regularized space, in
@@ -379,9 +380,11 @@ To submit:
    The script stops with a message naming the row if one of these is wrong.
    Leave the optional `sample` and `coverage` columns to the maintainers: you
    give your sample fingerprint (LLM track) and your model's coverage in the PR
-   description, and they record them in the CSV. An LLM-track row on a sample
-   other than the track's default is marked with a dagger and a note naming its
-   sample; a row with coverage under 99% gets a footnote.
+   description, and they record them in the CSV. The `sample` column is empty
+   for a track's default sample (on the LLM track, the camera-ready build's
+   LLM sample). An LLM-track row on another sample, such as the paper's three
+   LLM entries, is marked with a dagger and a note naming its sample; a row
+   with coverage under 99% gets a footnote.
 4. **In the PR description** (the template asks for each item):
    - the link to the public repository with the model and training code;
    - the exact commands, from `proforma20q build` to the forecast file and the

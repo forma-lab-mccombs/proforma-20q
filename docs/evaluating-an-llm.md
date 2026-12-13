@@ -254,9 +254,10 @@ about answered calls that recorded no usage, whose cost is not in the total.
 
 **New entries** are produced with `proforma20q llm` on the
 [camera-ready build's](reproducing.md#camera-ready-and-paper-submission-builds)
-LLM sample (fingerprint `6959e3be8c6674fa`, 2,081 origins) and are listed in
-the [LLM track](../README.md#llm-track). The current entries and Forma are
-scored on the 2,172,720 cells that all of them cover. A fresh WRDS pull can draw
+LLM sample (fingerprint `6959e3be8c6674fa`, 2,081 origins). It is the
+[LLM track](../README.md#llm-track)'s default sample: the track's Forma score
+and its unmarked entries are on it, scored on the 2,172,720 cells that all of
+them cover. A fresh WRDS pull can draw
 a different sample: the firms are drawn at random from the eligible ones, so a
 small change in which firms are eligible can change most of the firms drawn. If
 `llm sample --expect-fingerprint 6959e3be8c6674fa` prints
@@ -264,8 +265,8 @@ MISMATCH, the run would not be on the leaderboard's sample and cannot enter the
 track as is: open an issue before spending API credit. Submit as described in
 [SUBMISSION.md](../SUBMISSION.md#adding-a-model-to-the-leaderboard): give the
 sample fingerprint and your model's coverage in the PR description, and the
-maintainers record them in the leaderboard CSV (`sample` and `coverage`
-columns).
+maintainers record the coverage in the leaderboard CSV (`coverage` column; the
+`sample` column stays empty for the default sample).
 
 **The paper's three LLM entries** were elicited on the
 [paper-submission build's](reproducing.md#camera-ready-and-paper-submission-builds)
@@ -275,9 +276,10 @@ seed, but from different builds, and the draw came out as different firms: one
 firm of 133 and 10 origins are in both. Scores on the two samples are therefore
 not like-for-like. Forma, scored on both, gives a sense of how much the sample
 matters: its R² is 32.1% on the paper's sample and 32.4% on the camera-ready
-one, and its MAE is 0.3455 and 0.3508. The leaderboard marks which sample each entry used: an LLM-track row whose
-sample is not the track's default carries a dagger and a note naming its
-sample.
+one, and its MAE is 0.3455 and 0.3508. The leaderboard marks which sample
+each entry used: an LLM-track row whose sample is not the track's default
+carries a dagger and a note naming its sample. The paper's three entries are
+the rows that carry it; the note also gives Forma's score on their sample.
 
 Within one sample, scores from `llm score` are directly comparable with each
 other and with Forma and the baselines, which are scored on the same cells.
