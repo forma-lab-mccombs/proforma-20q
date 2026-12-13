@@ -69,7 +69,7 @@ MAE is scored on a median forecast, so only models that publish one are ranked h
 
 ### LLM track
 
-Five frontier LLMs; the two not marked † were queried on the camera-ready build's fixed-budget sample of 2,081 forecast origins (2,172,720 cells),
+Six frontier LLMs; the three not marked † were queried on the camera-ready build's fixed-budget sample of 2,081 forecast origins (2,172,718 cells),
 with Forma re-scored on the same cells. The LLMs' links go to the prompting harness and its prompts. To run a new LLM
 with your own API key, see [Evaluating an LLM](docs/evaluating-an-llm.md).
 
@@ -78,11 +78,12 @@ with your own API key, see [Evaluating an LLM](docs/evaluating-an-llm.md).
 | # | Model | Type | R² ↑ |
 |:-:|---|---|--:|
 | 🥇 | **[Forma (Gaussian)](https://github.com/forma-lab-mccombs/forma-release)**<br><sub>5-seed Gaussian mixture</sub> | Forma | <img src="docs/leaderboard/bars/llm_forma_fgrid.svg" width="160" height="12" alt=""> 32.4% |
-| 🥈 | **[GPT-6.2 Sol](src/proforma20q/llm)**<br><sub>prompted, unstructured arm</sub> | Frontier LLM | <img src="docs/leaderboard/bars/llm_gpt_6_2_sol.svg" width="160" height="12" alt=""> 22.9% |
-| 🥉 | **[Claude Opus 5.5](src/proforma20q/llm)**<br><sub>prompted, unstructured arm</sub> | Frontier LLM | <img src="docs/leaderboard/bars/llm_claude_opus_5_5.svg" width="160" height="12" alt=""> 21.9% |
-| 4 | **[Claude Opus 4.8](https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm)**†<br><sub>prompted, unstructured arm</sub> | Frontier LLM | <img src="docs/leaderboard/bars/llm_claude_opus_4_8.svg" width="160" height="12" alt=""> 19.5% |
-| 5 | **[GPT-5.5](https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm)**†<br><sub>prompted, unstructured arm</sub> | Frontier LLM | <img src="docs/leaderboard/bars/llm_gpt_5_5.svg" width="160" height="12" alt=""> 18.4% |
-| 6 | **[Claude Sonnet 5](https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm)**†<br><sub>prompted, unstructured arm</sub> | Frontier LLM | <img src="docs/leaderboard/bars/llm_claude_sonnet_5.svg" width="160" height="12" alt=""> 16.5% |
+| 🥈 | **[GPT-6.3 Astra](src/proforma20q/llm)**<br><sub>prompted, unstructured arm</sub> | Frontier LLM | <img src="docs/leaderboard/bars/llm_gpt_6_3_astra.svg" width="160" height="12" alt=""> 25.3% |
+| 🥉 | **[GPT-6.2 Sol](src/proforma20q/llm)**<br><sub>prompted, unstructured arm</sub> | Frontier LLM | <img src="docs/leaderboard/bars/llm_gpt_6_2_sol.svg" width="160" height="12" alt=""> 22.9% |
+| 4 | **[Claude Opus 5.5](src/proforma20q/llm)**<br><sub>prompted, unstructured arm</sub> | Frontier LLM | <img src="docs/leaderboard/bars/llm_claude_opus_5_5.svg" width="160" height="12" alt=""> 21.9% |
+| 5 | **[Claude Opus 4.8](https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm)**†<br><sub>prompted, unstructured arm</sub> | Frontier LLM | <img src="docs/leaderboard/bars/llm_claude_opus_4_8.svg" width="160" height="12" alt=""> 19.5% |
+| 6 | **[GPT-5.5](https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm)**†<br><sub>prompted, unstructured arm</sub> | Frontier LLM | <img src="docs/leaderboard/bars/llm_gpt_5_5.svg" width="160" height="12" alt=""> 18.4% |
+| 7 | **[Claude Sonnet 5](https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm)**†<br><sub>prompted, unstructured arm</sub> | Frontier LLM | <img src="docs/leaderboard/bars/llm_claude_sonnet_5.svg" width="160" height="12" alt=""> 16.5% |
 
 <details><summary>Absolute error (MAE ↓), LLM sample</summary>
 
@@ -90,12 +91,13 @@ MAE is scored on a median forecast, or on the LLM's answer as given.
 
 | # | Model | Type | MAE ↓ |
 |:-:|---|---|--:|
-| 🥇 | **[Forma (Laplace)](https://github.com/forma-lab-mccombs/forma-release)**<br><sub>5-seed Laplace mixture</sub> | Forma | `0.3508` |
-| 🥈 | **[GPT-6.2 Sol](src/proforma20q/llm)**<br><sub>prompted, unstructured arm</sub> | Frontier LLM | `0.3548` |
-| 🥉 | **[Claude Opus 5.5](src/proforma20q/llm)**<br><sub>prompted, unstructured arm</sub> | Frontier LLM | `0.3563` |
-| 4 | **[Claude Opus 4.8](https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm)**†<br><sub>prompted, unstructured arm</sub> | Frontier LLM | `0.3613` |
-| 5 | **[GPT-5.5](https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm)**†<br><sub>prompted, unstructured arm</sub> | Frontier LLM | `0.3627` |
-| 6 | **[Claude Sonnet 5](https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm)**†<br><sub>prompted, unstructured arm</sub> | Frontier LLM | `0.3683` |
+| 🥇 | **[GPT-6.3 Astra](src/proforma20q/llm)**<br><sub>prompted, unstructured arm</sub> | Frontier LLM | `0.3434` |
+| 🥈 | **[Forma (Laplace)](https://github.com/forma-lab-mccombs/forma-release)**<br><sub>5-seed Laplace mixture</sub> | Forma | `0.3508` |
+| 🥉 | **[GPT-6.2 Sol](src/proforma20q/llm)**<br><sub>prompted, unstructured arm</sub> | Frontier LLM | `0.3548` |
+| 4 | **[Claude Opus 5.5](src/proforma20q/llm)**<br><sub>prompted, unstructured arm</sub> | Frontier LLM | `0.3563` |
+| 5 | **[Claude Opus 4.8](https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm)**†<br><sub>prompted, unstructured arm</sub> | Frontier LLM | `0.3613` |
+| 6 | **[GPT-5.5](https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm)**†<br><sub>prompted, unstructured arm</sub> | Frontier LLM | `0.3627` |
+| 7 | **[Claude Sonnet 5](https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm)**†<br><sub>prompted, unstructured arm</sub> | Frontier LLM | `0.3683` |
 
 </details>
 

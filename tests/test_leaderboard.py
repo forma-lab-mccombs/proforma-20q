@@ -105,7 +105,7 @@ def test_default_rows_alone_have_no_markers(tmp_path):
     m, rows, block = _block(tmp_path)
     assert m.DAGGER not in block and m.DOUBLE_DAGGER not in block
     assert 'except entries marked' not in block
-    assert "Two frontier LLMs, queried on the camera-ready build's fixed-budget sample of 2,081 forecast origins (2,172,720 cells)" in block
+    assert "Three frontier LLMs, queried on the camera-ready build's fixed-budget sample of 2,081 forecast origins (2,172,718 cells)" in block
     assert "The Full track matches a column of the paper's Table 1." in block
     assert 'Each LLM was run on the unstructured prompt arm.' in block and 'structured arm scores lower' not in block
 
@@ -117,19 +117,19 @@ def test_real_csv_marks_the_paper_llms():
     flat = block.replace('\n', ' ')
     # the track's default sample is the camera-ready one: Forma and the LLMs added after the paper, unmarked
     default = [r for r in rows if r['track'] == 'llm' and not r['sample']]
-    assert {r['cells'] for r in default} == {2172720}
-    assert {r['model_id'] for r in default} == {'forma_fgrid', 'forma_lap05_fgrid', 'gpt_6_2_sol', 'claude_opus_5_5'}
+    assert {r['cells'] for r in default} == {2172718}
+    assert {r['model_id'] for r in default} == {'forma_fgrid', 'forma_lap05_fgrid', 'gpt_6_3_astra', 'gpt_6_2_sol', 'claude_opus_5_5'}
     assert all(r['coverage'] is None or r['coverage'] >= m.COVERAGE_FLOOR for r in default)
-    for name in ('GPT-6.2 Sol', 'Claude Opus 5.5'):
+    for name in ('GPT-6.3 Astra', 'GPT-6.2 Sol', 'Claude Opus 5.5'):
         assert block.count(f'**[{name}](src/proforma20q/llm)**<br>') == 2  # R² and MAE tables, no marker
     assert (ROOT / 'src' / 'proforma20q' / 'llm').is_dir()  # the relative link resolves
     # the paper's three LLMs are on the paper's sample and carry the dagger; Forma's paper-sample rows are reference rows
     paper = [r for r in rows if r['sample']]
     assert {r['sample'] for r in paper} == {m.PAPER} and {r['cells'] for r in paper} == {2161399}
     ranked = m.ranked(rows, 'llm', 'r2')
-    assert [r['model_id'] for r in ranked] == ['forma_fgrid', 'gpt_6_2_sol', 'claude_opus_5_5',
+    assert [r['model_id'] for r in ranked] == ['forma_fgrid', 'gpt_6_3_astra', 'gpt_6_2_sol', 'claude_opus_5_5',
                                                'claude_opus_4_8', 'gpt_5_5', 'claude_sonnet_5']
-    assert [bool(r['sample']) for r in ranked] == [False, False, False, True, True, True]
+    assert [bool(r['sample']) for r in ranked] == [False, False, False, False, True, True, True]
     assert ranked[0]['score'] == 0.3237
     for name in ('Claude Opus 4.8', 'GPT-5.5', 'Claude Sonnet 5'):
         assert block.count(f'**[{name}](https://github.com/forma-lab-mccombs/forma-release/tree/main/scripts/llm)**†') == 2
@@ -137,12 +137,13 @@ def test_real_csv_marks_the_paper_llms():
             "(2,161,399 cells). That sample is an earlier draw under the same design and shares only one of its 133 "
             "firms with the camera-ready one, so these scores are not like-for-like with the others. On that sample, "
             "Forma (Gaussian) scores 32.1% and Forma (Laplace) has an MAE of 0.3455.") in flat
-    assert ("Five frontier LLMs; the two not marked † were queried on the camera-ready build's fixed-budget sample of "
-            "2,081 forecast origins (2,172,720 cells), with Forma re-scored on the same cells.") in flat
+    assert ("Six frontier LLMs; the three not marked † were queried on the camera-ready build's fixed-budget sample of "
+            "2,081 forecast origins (2,172,718 cells), with Forma re-scored on the same cells.") in flat
     assert "only Forma is shown here, re-scored on each sample." in flat
     assert [r['model_id'] for r in m.ranked(rows, 'llm', 'mae')] == [
-        'forma_lap05_fgrid', 'gpt_6_2_sol', 'claude_opus_5_5', 'claude_opus_4_8', 'gpt_5_5', 'claude_sonnet_5']
-    assert m.ranked(rows, 'llm', 'mae')[0]['score'] == 0.3508
+        'gpt_6_3_astra', 'forma_lap05_fgrid', 'gpt_6_2_sol', 'claude_opus_5_5', 'claude_opus_4_8', 'gpt_5_5',
+        'claude_sonnet_5']
+    assert [r['score'] for r in m.ranked(rows, 'llm', 'mae')[:2]] == [0.3434, 0.3508]
     assert "The Full track and the LLM-track entries marked † match two columns of the paper's Table 1." in flat
     assert "The paper's LLMs (†) are ranked on their better prompt arm" in flat
     assert 'Opus 4.8 18.3%, GPT-5.5 17.7%, Sonnet 5 14.3%. The other LLMs were run on the unstructured arm only.' in flat
@@ -169,8 +170,8 @@ def test_dagger_row_with_different_cells_renders_marker_and_note(tmp_path):
             "(2,000,000 cells). That sample is an earlier draw under the same design") in block
     assert 'not like-for-like with the others.' in block and 'differ slightly' not in block
     assert 'every model is scored on the same canonical sample, except entries marked †.' in block.replace('\n', ' ')
-    assert ("Three frontier LLMs; the two not marked † were queried on the camera-ready build's fixed-budget sample "
-            "of 2,081 forecast origins (2,172,720 cells)") in block.replace('\n', ' ')
+    assert ("Four frontier LLMs; the three not marked † were queried on the camera-ready build's fixed-budget sample "
+            "of 2,081 forecast origins (2,172,718 cells)") in block.replace('\n', ' ')
     assert 'Forma (Gaussian) scores' not in block  # no reference row, so the note quotes no Forma score
     assert m.STRUCTURED_ARM[0][0] == 'Opus 4.8' and 'Opus 4.8 18.3%' in block
     assert "The paper's LLMs (†) are ranked on their better prompt arm" in block
@@ -185,7 +186,7 @@ def test_forma_reference_row_is_reported_in_the_note_and_not_ranked(tmp_path):
     llm_section = block.split('### LLM track')[1]
     assert llm_section.count('Forma (Gaussian)') == 2  # the ranked row and the note; no second table row
     assert len(m.render(rows)) == len(m.render(_block(tmp_path)[1])) + 1  # only the new LLM gets a bar
-    assert '2,172,720 cells' in block  # the intro still describes the default sample
+    assert '2,172,718 cells' in block  # the intro still describes the default sample
 
 
 def test_mismatched_cells_within_one_sample_is_an_error(tmp_path):
@@ -221,8 +222,8 @@ def test_duplicate_check_includes_the_sample(tmp_path):
 
 
 def test_coverage_below_the_floor_gets_a_footnote_and_above_does_not(tmp_path):
-    low = f'llm,r2,thin_llm,Thin LLM,Frontier LLM,0.15,2172720,prompted,{LLM},,0.97'
-    ok = f'llm,r2,full_llm,Full LLM,Frontier LLM,0.14,2172720,prompted,{LLM},,0.995'
+    low = f'llm,r2,thin_llm,Thin LLM,Frontier LLM,0.15,2172718,prompted,{LLM},,0.97'
+    ok = f'llm,r2,full_llm,Full LLM,Frontier LLM,0.14,2172718,prompted,{LLM},,0.995'
     m, rows, block = _block(tmp_path, [low, ok])
     assert '**[Thin LLM](https://example.org)**‡' in block
     assert '**[Full LLM](https://example.org)**<br>' in block
@@ -234,12 +235,12 @@ def test_coverage_below_the_floor_gets_a_footnote_and_above_does_not(tmp_path):
 def test_coverage_must_be_a_fraction(tmp_path):
     m = _load()
     for bad in ('0', '1.2', 'abc'):
-        _write_csv(tmp_path, m, lambda rows: rows + [f'llm,r2,x,X,Frontier LLM,0.1,2172720,d,{LLM},,{bad}'])
+        _write_csv(tmp_path, m, lambda rows: rows + [f'llm,r2,x,X,Frontier LLM,0.1,2172718,d,{LLM},,{bad}'])
         with pytest.raises(m.LeaderboardError):
             m.load()
 
 
 def test_more_than_nine_llms_do_not_crash(tmp_path):
-    extra = [f'llm,r2,llm_{i},LLM {i},Frontier LLM,0.1,2172720,prompted,{LLM},,' for i in range(8)]
+    extra = [f'llm,r2,llm_{i},LLM {i},Frontier LLM,0.1,2172718,prompted,{LLM},,' for i in range(8)]
     m, rows, block = _block(tmp_path, extra)
-    assert '10 frontier LLMs, queried on' in block
+    assert '11 frontier LLMs, queried on' in block
