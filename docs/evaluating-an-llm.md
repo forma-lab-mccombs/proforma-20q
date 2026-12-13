@@ -256,7 +256,7 @@ about answered calls that recorded no usage, whose cost is not in the total.
 [camera-ready build's](reproducing.md#camera-ready-and-paper-submission-builds)
 LLM sample (fingerprint `6959e3be8c6674fa`, 2,081 origins). It is the
 [LLM track](../README.md#llm-track)'s default sample: the track's Forma score
-and its unmarked entries are on it, scored on the 2,172,720 cells that all of
+and its unmarked entries are on it, scored on the 2,172,718 cells that all of
 them cover. A fresh WRDS pull can draw
 a different sample: the firms are drawn at random from the eligible ones, so a
 small change in which firms are eligible can change most of the firms drawn. If
